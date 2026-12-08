@@ -1,0 +1,1656 @@
+=== CELL 0 (markdown) ===
+# Курсова робота: MPC-управління інвестиційним портфелем (22 активи, варіант 12)
+
+**Як запускати:** `Kernel → Restart & Run All`. Ноутбук самодостатній: усе, що потрібно — один файл `prices_clean_full.csv`
+(лежить у `./data/` або поруч із ноутбуком). Якщо його немає або `FORCE_DOWNLOAD = True` — котирування завантажуються з Yahoo Finance.
+
+```
+pip install numpy pandas scipy matplotlib cvxpy osqp statsmodels yfinance
+```
+
+| Розділ | Що робить | Орієнтовний час |
+|---|---|---|
+| 0 | Конфігурація, дані, дохідності ξ(k) | секунди |
+| 1 | ШПФ, теорема Котельникова, вибір T0 | секунди |
+| 2 | Модель у просторі станів, верифікація, MPC (QP + аналітика), Buy & Hold | кілька хвилин |
+| 3 | Монте-Карло за шумом прогнозу, пороги, керованість | ~72 хв без кешу (`D_mc_runs_*.csv`); із кешем — ~1 хв (лише тест горизонту $N_p$) |
+| 4 | ADF / Льюнга–Бокса / ACF-PACF, AR · ARMA · ARIMA у режимі walk-forward → MPC | ~4–5 хв |
+| 5 (⋆) | Моделі ШІ (GRU, Ridge, HistGradientBoosting, Ансамбль) у walk-forward → MPC і зведене порівняння | ~3–4 хв навчання; із кешем `F_ai_*.npz` — ~2 хв (лише QP-симуляції) |
+| 6 (⋆⋆) | ARX-модель BTC-USD, передавальна функція W(z), карта полюсів/нулів, стійкість і керованість | секунди |
+
+Усі таблиці зберігаються в `./results/`, усі графіки — в `./figures/`.
+Усі результати симуляцій зберігаються у словнику `RESULTS`.
+
+=== CELL 1 (code) ===
+# ============================ 0. КОНФІГУРАЦІЯ ТА ІМПОРТИ ============================
+import json, time, warnings
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.fft import rfft, rfftfreq
+
+warnings.filterwarnings("ignore")
+plt.rcParams.update({"figure.figsize": (11, 5), "axes.grid": True, "grid.alpha": 0.3})
+SEED = 42
+RNG = np.random.default_rng(SEED)
+
+# ---- дані ----
+FORCE_DOWNLOAD   = False           # True -> заново завантажити котирування з Yahoo Finance (потрібен інтернет)
+START_DATE, END_DATE = "2023-12-01", "2026-12-05"
+USAR_FIRST_TRADE = "2025-03-14"    # до цієї дати на Yahoo міститься історія SPAC (IPXX) -> обрізаємо
+YF_SYMBOL        = {"GOLD": "B"}   # Barrick: тикер NYSE GOLD -> B з 09.05.2025
+ENERGY_THRESHOLD = 0.95            # п. 1: поріг накопиченої енергії спектра
+
+# ---- модель портфеля та MPC (п. 2) ----
+ALPHA = BETA = 0.0005              # комісії 0.05 %
+R_YEAR, RHO_YEAR, TRADING_DAYS = 0.05, 0.09, 252   # інфляція 5 %, уставка 9 % (у 1.8 раза вища за інфляцію)
+Y0 = 100_000.0                     # початковий капітал (усе в кеші)
+W = 60                             # вікно розігріву (єдине для всіх стратегій)
+NP_MAIN, NP_ALT = 20, 48           # горизонти прогнозу MPC, кроків
+RQ = 0.1                           # R/Q (Q = 100, R = 10 за ТЗ)
+RQ_GRID = [1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]   # сітка для аналізу чутливості до R/Q
+
+# ---- Монте-Карло (п. 3) ----
+QUICK = False                      # True -> скорочений прогін для перевірки коду
+S_GRID, S_EXT = [0.1, 0.25, 0.5, 0.88, 1.0, 2.0, 5.0], 10.0       # σ_i = s·σ_ξ,i ; s = 5 беремо лише при δ = 0
+D_GRID = [-1.0, -0.5, -0.1, -0.02, -0.005, 0.0, 0.005, 0.02, 0.1, 0.5, 1.0]                  # δ = d·медіана(σ_ξ,i)
+N_REP_SIGMA = 2 if QUICK else 5    # реалізацій шуму при δ = 0
+N_REP_GRID  = 1 if QUICK else 3    # реалізацій на вузол сітки (σ, δ ≠ 0)
+
+# ---- п. 4 ----
+REFIT_EVERY = 20                   # періодичність переоцінювання параметрів класичних моделей, торгових днів
+
+R_STEP   = (1 + R_YEAR)   ** (1 / TRADING_DAYS) - 1     # інфляція на крок T0
+RHO_STEP = (1 + RHO_YEAR) ** (1 / TRADING_DAYS) - 1     # уставка на крок T0
+
+# ---- склад портфеля: (категорія, умовний тикер, базовий тикер активу) ----
+PORTFOLIO = [
+    ("Штучний інтелект",        "NVDB",  "NVDA"), ("Штучний інтелект",        "GOOGB", "GOOG"),
+    ("Гірничий видобуток",      "USARB", "USAR"), ("Гірничий видобуток",      "BHPB",  "BHP"),
+    ("Золото / мідь",           "NEMB",  "NEM"),  ("Золото / мідь",           "GOLDB", "GOLD"),
+    ("Високі технології",       "SMCIB", "SMCI"), ("Високі технології",       "CRDOB", "CRDO"),
+    ("Програмне забезпечення",  "MDBB",  "MDB"),  ("Програмне забезпечення",  "ZMB",   "ZM"),
+    ("Фінанси",                 "GSB",   "GS"),   ("Фінанси",                 "MUB",   "MU"),
+    ("Енергетика",              "FLNCB", "FLNC"), ("Енергетика",              "NEEB",  "NEE"),
+    ("Аерокосмос",              "LHXB",  "LHX"),  ("Аерокосмос",              "ASTSB", "ASTS"),
+    ("Їжа / напої",             "KOB",   "KO"),   ("Їжа / напої",             "PEPB",  "PEP"),
+    ("Медіа / товари",          "NFLXB", "NFLX"), ("Медіа / товари",          "AMZNB", "AMZN"),
+    ("Криптовалюти",            "BTC",   "BTC-USD"), ("Криптовалюти",         "BNB",   "BNB-USD"),
+]
+TICKERS = [row[2] for row in PORTFOLIO]
+N_ASSETS = len(TICKERS); NX = N_ASSETS + 1; NU = 2 * N_ASSETS      # 22 активи, 23 стани, 44 керування
+assert N_ASSETS == 22
+
+# ---- каталоги та допоміжні функції ----
+def _find_data_dir():
+    for d in (Path.cwd() / "data", Path.cwd()):
+        if (d / "prices_clean_full.csv").exists():
+            return d
+    return Path.cwd() / "data"
+
+DATA_DIR, FIG_DIR, RES_DIR = _find_data_dir(), Path("figures"), Path("results")
+for d in (DATA_DIR, FIG_DIR, RES_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+def save_fig(name):
+    plt.tight_layout(); plt.savefig(FIG_DIR / name, dpi=200); plt.show()
+
+def save_table(df, name):
+    df.to_csv(RES_DIR / name, index=False, encoding="utf-8-sig")
+
+RESULTS = {}      # назва стратегії -> результат симуляції (Y, X, P, Q, fees, ...)
+print(f"Дані: {DATA_DIR.resolve()} | R_step = {R_STEP:.3e} | ρ_step = {RHO_STEP:.3e} | ρ/r = {RHO_YEAR / R_YEAR:.2f}")
+--- OUTPUT ---
+Дані: E:\Kursach1\data | R_step = 1.936e-04 | ρ_step = 3.420e-04 | ρ/r = 1.80
+
+
+=== CELL 2 (markdown) ===
+## 0. Дані та відносна дохідність
+
+Ціни закриття (із поправкою на дивіденди та спліти) → перетин торгових дат усіх 22 активів (`inner join`: вихідні та свята США виключаються,
+зокрема з рядів криптовалют) → дохідність, узгоджена з динамікою моделі:
+
+$$\xi_i(k)=\frac{P_i(k+1)-P_i(k)}{P_i(k)}.$$
+
+USAR до 14.03.2025 на Yahoo — це історія SPAC (IPXX), тому спільне вікно починається з першого дня реальних торгів USAR.
+
+=== CELL 3 (code) ===
+# ============================ 0. ДАНІ ============================
+def download_prices():
+    import yfinance as yf
+    end_excl = (pd.Timestamp(END_DATE) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    cols = {}
+    for t in TICKERS:
+        df = yf.download(YF_SYMBOL.get(t, t), start=START_DATE, end=end_excl, auto_adjust=True, progress=False)
+        if df is None or df.empty:
+            raise RuntimeError(f"Не вдалося завантажити {t}")
+        close = df["Close"]
+        cols[t] = close.iloc[:, 0] if isinstance(close, pd.DataFrame) else close
+    raw = pd.concat(cols, axis=1)
+    raw.index = pd.to_datetime(raw.index).tz_localize(None).normalize()
+    return raw.sort_index()
+
+PRICES_CSV = DATA_DIR / "prices_clean_full.csv"
+if PRICES_CSV.exists() and not FORCE_DOWNLOAD:
+    prices = pd.read_csv(PRICES_CSV, index_col=0, parse_dates=True)
+    print(f"[OK] прочитано кеш {PRICES_CSV}")
+else:
+    print("Завантажую котирування з Yahoo Finance ...")
+    raw = download_prices()
+    raw.loc[raw.index < pd.Timestamp(USAR_FIRST_TRADE), "USAR"] = np.nan      # прибираємо SPAC-період
+    prices = raw.dropna(how="any")                                            # inner join торгових днів
+    prices.to_csv(PRICES_CSV)
+    print(f"[OK] збережено {PRICES_CSV}")
+
+prices = prices[TICKERS]
+assert (prices > 0).all().all() and not prices.isna().any().any()
+
+returns = (prices.shift(-1) / prices - 1.0).iloc[:-1]       # ξ(k), k = 0..K-1
+XI    = returns.to_numpy(float)                             # (K, 22)
+P_MAT = prices.to_numpy(float)                              # (K+1, 22): P(0)..P(K)
+K     = len(XI)
+DATES = prices.index[W:]                                    # дати точок капіталу y(W)..y(K)
+print(f"Вікно цін: {prices.index[0].date()} — {prices.index[-1].date()} ({len(prices)} днів) | K = {K} кроків | "
+      f"симуляція: {K - W} кроків після розігріву W = {W}")
+
+mapping = pd.DataFrame(PORTFOLIO, columns=["Категорія", "Тикер у таблиці", "Базовий тикер"])
+mapping["Символ Yahoo"] = mapping["Базовий тикер"].map(lambda t: YF_SYMBOL.get(t, t))
+mapping["Перша дата"] = [prices[t].index.min().date() for t in mapping["Базовий тикер"]]
+save_table(mapping, "ticker_mapping.csv")
+mapping
+--- OUTPUT ---
+[OK] прочитано кеш e:\Kursach1\data\prices_clean_full.csv
+Вікно цін: 2025-03-14 — 2026-12-04 (435 днів) | K = 434 кроків | симуляція: 374 кроків після розігріву W = 60
+
+                 Категорія Тикер у таблиці Базовий тикер Символ Yahoo  \
+0         Штучний інтелект            NVDB          NVDA         NVDA   
+1         Штучний інтелект           GOOGB          GOOG         GOOG   
+2       Гірничий видобуток           USARB          USAR         USAR   
+3       Гірничий видобуток            BHPB           BHP          BHP   
+4            Золото / мідь            NEMB           NEM          NEM   
+5            Золото / мідь           GOLDB          GOLD            B   
+6        Високі технології           SMCIB          SMCI         SMCI   
+7        Високі технології           CRDOB          CRDO         CRDO   
+8   Програмне забезпечення            MDBB           MDB          MDB   
+9   Програмне забезпечення             ZMB            ZM           ZM   
+10                 Фінанси             GSB            GS           GS   
+11                 Фінанси             MUB            MU           MU   
+12              Енергетика           FLNCB          FLNC         FLNC   
+13              Енергетика            NEEB           NEE          NEE   
+14              Аерокосмос            LHXB           LHX          LHX   
+15              Аерокосмос           ASTSB          ASTS         ASTS   
+16             Їжа / напої             KOB            KO           KO   
+17             Їжа / напої            PEPB           PEP          PEP   
+18          Медіа / товари           NFLXB          NFLX         NFLX   
+19          Медіа / товари           AMZNB          AMZN         AMZN   
+20            Криптовалюти             BTC       BTC-USD      BTC-USD   
+21            Криптовалюти             BNB       BNB-USD      BNB-USD   
+
+    Перша дата  
+0   2025-03-14  
+1   2025-03-14  
+2   2025-03-14  
+3   2025-03-14  
+4   2025-03-14  
+5   2025-03-14  
+6   2025-03-14  
+7   2025-03-14  
+8   2025-03-14  
+9   2025-03-14  
+10  2025-03-14  
+11  2025-03-14  
+12  2025-03-14  
+13  2025-03-14  
+14  2025-03-14  
+15  2025-03-14  
+16  2025-03-14  
+17  2025-03-14  
+18  2025-03-14  
+19  2025-03-14  
+20  2025-03-14  
+21  2025-03-14  
+
+=== CELL 4 (markdown) ===
+## 1. Період дискретизації $T_0$ (теорема Котельникова)
+
+**Теорема Котельникова:** сигнал з обмеженим спектром $f \le f_{\max}$ однозначно відновлюється за відліками, взятими з періодом
+$T_0 \le \dfrac{1}{2 f_{\max}}$. ДПФ ряду $x(k)$, $k=0..K-1$: $X(f_m)=\sum_{k} x(k)e^{-2\pi i mk/K}$, $f_m = m/(K\,\Delta t)$.
+Ряди попередньо **центруються** (інакше у $f=0$ домінує тренд). $f_{\max,i}$ — найменша частота, на якій накопичена енергія
+$\sum_{m' \le m}|X(f_{m'})|^2 / \sum_m |X(f_m)|^2$ досягає 95 % (залишок — високочастотний шум). Спільний крок: $f_{\max}=\max_i f_{\max,i}$, $T_0 = 1/(2f_{\max})$.
+
+=== CELL 5 (code) ===
+# ============================ 1. ШПФ І ТЕОРЕМА КОТЕЛЬНИКОВА ============================
+def kotelnikov(ret_df, threshold=ENERGY_THRESHOLD, dt=1.0):
+    freqs = rfftfreq(len(ret_df), d=dt)                         # [1/день]
+    spectra, rows = {}, []
+    for col in ret_df:
+        x = ret_df[col].to_numpy(float)
+        E = np.abs(rfft(x - x.mean())) ** 2                     # однобічний енергетичний спектр
+        spectra[col] = E
+        cum = np.cumsum(E) / E.sum()
+        f_i = float(freqs[min(int(np.searchsorted(cum, threshold)), len(freqs) - 1)])
+        rows.append({"Актив": col, "σ_ξ, %": x.std(ddof=1) * 100, "f_max_i, 1/день": f_i,
+                     "T0_i, днів": 1 / (2 * f_i) if f_i > 0 else np.inf})
+    return pd.DataFrame(rows), freqs, spectra
+
+fft_table, freqs, spectra = kotelnikov(returns)
+f_max   = fft_table["f_max_i, 1/день"].max()
+T0_theor = 1 / (2 * f_max)
+T0_white = 1 / (2 * freqs[-1] * ENERGY_THRESHOLD)               # еталон: суто білий шум
+T0 = max(1, int(np.floor(T0_theor)))                            # прив'язка до денної сітки: T0 = 1 торговий день
+
+print(f"f_Найквіста = {freqs[-1]:.4f} 1/день | f_max (95 % енергії, макс. по портфелю) = {f_max:.4f} 1/день")
+print(f"T0_теор = 1/(2 f_max) = {T0_theor:.3f} торг. дня (для білого шуму {T0_white:.3f}) -> прийнято T0 = {T0} торговий день")
+save_table(fft_table, "A_fft_kotelnikov.csv")
+
+rep = ["NVDA", "USAR", "GOLD", "KO", "BTC-USD", "BNB-USD"]
+fig, ax = plt.subplots(1, 2, figsize=(14, 5))
+for t in rep:
+    ax[0].plot(freqs, spectra[t] / spectra[t].max(), lw=1, alpha=.85, label=t)
+    ax[1].plot(freqs, np.cumsum(spectra[t]) / spectra[t].sum() * 100, lw=1.2, label=t)
+for a in ax:
+    a.axvline(f_max, color="red", ls="--", label=f"$f_{{max}}$ = {f_max:.3f} 1/день"); a.set_xlabel("Частота f, 1/день")
+ax[1].axhline(95, color="k", ls=":", label="поріг 95 %")
+ax[0].set_title("Нормовані спектри ШПФ (центровані дохідності)"); ax[0].set_ylabel("|X(f)|² / max")
+ax[1].set_title("Накопичена енергія спектра, %"); ax[0].legend(fontsize=8); ax[1].legend(fontsize=8, loc="lower right")
+save_fig("A_fft_kotelnikov.png")
+fft_table.round(4)
+--- OUTPUT ---
+f_Найквіста = 0.5000 1/день | f_max (95 % енергії, макс. по портфелю) = 0.4931 1/день
+T0_теор = 1/(2 f_max) = 1.014 торг. дня (для білого шуму 1.053) -> прийнято T0 = 1 торговий день
+
+<Figure size 1400x500 with 2 Axes>
+      Актив  σ_ξ, %  f_max_i, 1/день  T0_i, днів
+0      NVDA  3.1050           0.4839      1.0333
+1      GOOG  2.1017           0.4747      1.0534
+2      USAR  8.1027           0.4747      1.0534
+3       BHP  2.1199           0.4839      1.0333
+4       NEM  2.9386           0.4839      1.0333
+5      GOLD  2.8571           0.4793      1.0433
+6      SMCI  5.5156           0.4885      1.0236
+7      CRDO  5.9607           0.4700      1.0637
+8       MDB  4.5458           0.4654      1.0743
+9        ZM  2.5858           0.4839      1.0333
+10       GS  2.0761           0.4931      1.0140
+11       MU  4.9107           0.4700      1.0637
+12     FLNC  7.2164           0.4516      1.1071
+13      NEE  1.5228           0.4793      1.0433
+14      LHX  1.6866           0.4793      1.0433
+15     ASTS  6.4590           0.4770      1.0483
+16       KO  1.1450           0.4793      1.0433
+17      PEP  1.4044           0.4747      1.0534
+18     NFLX  2.1755           0.4747      1.0534
+19     AMZN  2.2542           0.4700      1.0637
+20  BTC-USD  2.7257           0.4677      1.0690
+21  BNB-USD  3.0742           0.4770      1.0483
+
+=== CELL 6 (markdown) ===
+## 2. Модель у просторі станів та MPC
+
+**Поелементна динаміка** ($x_i$ — капітал в активі, $x_{23}$ — кеш; $p_i,q_i\ge0$ — купівля/продаж):
+
+$$x_i(k+1)=[1+\xi_i(k)]\,[x_i(k)+p_i(k)-q_i(k)],\qquad
+x_{23}(k+1)=[1-r]\Big[x_{23}(k)-(1+\alpha)\sum p_i+(1-\beta)\sum q_i\Big].$$
+
+**Матрична форма** $x(k+1)=A(k)x(k)+B(k)u(k)$, $y=Cx$, $C=[1\ \dots\ 1]$:
+$A(k)=\mathrm{diag}(1+\xi_1,\dots,1+\xi_{22},\,1-r)$; у $B(k)\in\mathbb R^{23\times44}$ рядки $1..22$ містять $(1+\xi_i)$ у стовпці $i$ (для $p_i$) та $-(1+\xi_i)$
+у стовпці $22+i$ (для $q_i$), а рядок 23 — $-(1-r)(1+\alpha)$ для всіх $p$ та $+(1-r)(1-\beta)$ для всіх $q$.
+
+=== CELL 7 (code) ===
+# ============================ 2.1–2.2. МОДЕЛЬ A(k), B(k), C ============================
+C = np.ones((1, NX))
+
+def build_A(xi_k, r=R_STEP):
+    return np.diag(np.append(1.0 + xi_k, 1.0 - r))                            # 23×23
+
+def build_B(xi_k, r=R_STEP, alpha=ALPHA, beta=BETA):
+    B = np.zeros((NX, NU)); g = 1.0 + xi_k                                    # 23×44
+    B[:N_ASSETS, :N_ASSETS] =  np.diag(g)                                     # купівлі p_i
+    B[:N_ASSETS, N_ASSETS:] = -np.diag(g)                                     # продажі q_i
+    B[N_ASSETS, :N_ASSETS]  = -(1 - r) * (1 + alpha)                          # списання кешу
+    B[N_ASSETS, N_ASSETS:]  =  (1 - r) * (1 - beta)                           # надходження кешу
+    return B
+
+def step_matrix(x, u, xi_k, r=R_STEP, alpha=ALPHA, beta=BETA):
+    return build_A(xi_k, r) @ x + build_B(xi_k, r, alpha, beta) @ u
+
+def step_elementwise(x, u, xi_k, r=R_STEP, alpha=ALPHA, beta=BETA):
+    p, q = u[:N_ASSETS], u[N_ASSETS:]
+    out = np.empty(NX)
+    out[:N_ASSETS] = (1 + xi_k) * (x[:N_ASSETS] + p - q)
+    out[N_ASSETS]  = (1 - r) * (x[N_ASSETS] - (1 + alpha) * p.sum() + (1 - beta) * q.sum())
+    return out
+
+# --- верифікація: матричний крок == поелементний (допуск 1e-12) ---
+err = 0.0
+for k in range(K):
+    for _ in range(5):
+        x = RNG.dirichlet(np.ones(NX)); u = RNG.uniform(0, 0.05, NU)
+        err = max(err, np.abs(step_matrix(x, u, XI[k]) - step_elementwise(x, u, XI[k])).max())
+print(f"Верифікація A·x+B·u vs поелементно ({K * 5} тестів): max|Δ| = {err:.2e}")
+assert err < 1e-12
+
+# --- ранг B(k): повний рядковий ранг 23 забезпечено умовою α+β ≠ 0 ---
+sv = np.array([np.linalg.svd(build_B(XI[k]), compute_uv=False) for k in range(K)])
+ranks = np.array([np.linalg.matrix_rank(build_B(XI[k])) for k in range(K)])
+rank_nofee = np.linalg.matrix_rank(build_B(XI[0], alpha=0.0, beta=0.0))
+print(f"rank B(k): min = {ranks.min()}, max = {ranks.max()} (потрібно {NX}) | σ_min(B) ∈ [{sv[:, -1].min():.3e}, {sv[:, -1].max():.3e}]")
+print(f"Без комісій (α=β=0): rank B = {rank_nofee} < {NX} -> повний ранг тримається на умові α+β ≠ 0")
+xi_star = (1 - R_STEP) * (1 + ALPHA) - 1
+print(f"Поріг окупності одноденної купівлі ξ* = (1-r)(1+α)-1 = {xi_star * 100:.4f} %")
+
+fig, ax = plt.subplots(1, 2, figsize=(13, 4.5))
+im = ax[0].imshow(build_B(XI[0]), cmap="RdBu_r", vmin=-1.1, vmax=1.1, aspect="auto")
+ax[0].axvline(N_ASSETS - .5, color="k", lw=.8); ax[0].axhline(N_ASSETS - .5, color="k", lw=.8)
+ax[0].set_title("Структура B(0), 23×44"); ax[0].set_xlabel("p_1..p_22 | q_1..q_22"); ax[0].set_ylabel("x_1..x_22, кеш"); plt.colorbar(im, ax=ax[0])
+ax[1].plot(returns.index, sv[:, -1], color="darkgreen"); ax[1].set_title("σ_min(B(k))"); ax[1].tick_params(axis="x", rotation=30)
+save_fig("B_state_space.png")
+--- OUTPUT ---
+Верифікація A·x+B·u vs поелементно (2170 тестів): max|Δ| = 4.49e-16
+rank B(k): min = 23, max = 23 (потрібно 23) | σ_min(B) ∈ [6.460e-04, 7.523e-04]
+Без комісій (α=β=0): rank B = 22 < 23 -> повний ранг тримається на умові α+β ≠ 0
+Поріг окупності одноденної купівлі ξ* = (1-r)(1+α)-1 = 0.0306 %
+
+<Figure size 1300x450 with 3 Axes>
+
+=== CELL 8 (markdown) ===
+### 2.3. Постановка задачі MPC
+
+Уставка: $g(k+j)=y(k)(1+\rho)^j$. Функціонал на горизонті $N_p$ (ваги $Q=1$, $R\to R/Q$):
+
+$$J(k)=\sum_{j=1}^{N_p}\Big[(y(k+j)-g(k+j))^2+\tfrac{R}{Q}\,\|u(k+j-1)\|^2\Big]\to\min.$$
+
+**Блочний запис** для нестаціонарної системи: $\hat y=\hat A x(k)+\hat B\hat u$, де використовуються добутки матриць переходу
+$\Phi(k+j,k)=A(k+j-1)\cdots A(k)$ (а не степінь однієї матриці). **Два режими:**
+1. *Аналітика без обмежень:* $\hat u^*=-H^{-1}f$, $H=\hat B^T\hat Q\hat B+\hat R$, $f=\hat B^T\hat Q(\hat A x-g)$ — допускає шорти та плече (нереалістично);
+2. *QP з обмеженнями* (CVXPY + OSQP у стандартній формі $\min \tfrac{1}{2}\hat u^T P\hat u + q^T\hat u$, де $P = 2H$, $q = 2f$) на **всьому** горизонті: $p,q\ge0$; $x_i+p_i-q_i\ge0$ (немає коротких продажів); кеш після угод $\ge0$ (немає плеча).
+
+Застосовується лише перший вектор $u^*(k)$; реальний портфель оновлюється за **істинними** $\xi(k)$.
+
+=== CELL 9 (code) ===
+# ============================ 2.3. ЯДРО MPC ============================
+import cvxpy as cp
+
+OSQP_KW = dict(solver=cp.OSQP, warm_start=True, polish=True, eps_abs=1e-7, eps_rel=1e-7, max_iter=100_000)
+_QP_CACHE = {}
+
+def get_qp(H, constrained=True):
+    # QP на горизонті H; компілюється один раз (DPP), далі змінюються лише параметри x0, gam, Rw
+    key = (H, constrained)
+    if key in _QP_CACHE:
+        return _QP_CACHE[key]
+    x0  = cp.Parameter(NX)                       # нормований стан x(k)/y(k)
+    gam = cp.Parameter((H, N_ASSETS))            # 1 + ξ̂(k+j), j = 0..H-1
+    Rw  = cp.Parameter(nonneg=True)              # R/Q
+    p = cp.Variable((H, N_ASSETS)); q = cp.Variable((H, N_ASSETS)); X = cp.Variable((H + 1, NX))
+    cons = [X[0] == x0]
+    for j in range(H):
+        net      = X[j, :N_ASSETS] + p[j] - q[j]
+        cash_pre = X[j, N_ASSETS] - (1 + ALPHA) * cp.sum(p[j]) + (1 - BETA) * cp.sum(q[j])
+        cons += [X[j + 1, :N_ASSETS] == cp.multiply(gam[j], net), X[j + 1, N_ASSETS] == (1 - R_STEP) * cash_pre]
+        if constrained:
+            cons += [p[j] >= 0, q[j] >= 0, net >= 0, cash_pre >= 0]
+    g = (1 + RHO_STEP) ** np.arange(1, H + 1)    # уставка в частках y(k)
+    obj = cp.Minimize(cp.sum_squares(cp.sum(X[1:, :], axis=1) - g) + Rw * (cp.sum_squares(p) + cp.sum_squares(q)))
+    prob = cp.Problem(obj, cons)
+    assert prob.is_dpp()
+    _QP_CACHE[key] = (prob, x0, gam, Rw, p, q, X)
+    return _QP_CACHE[key]
+
+def solve_qp(x0n, xi_hat, rq, constrained=True, full=False):
+    H = xi_hat.shape[0]
+    prob, x0, gam, Rw, p, q, X = get_qp(H, constrained)
+    x0.value, gam.value, Rw.value = x0n, 1.0 + xi_hat, rq
+    t = time.perf_counter()
+    try:
+        prob.solve(**OSQP_KW)
+    except cp.error.SolverError:
+        return None, None, "solver_error", time.perf_counter() - t
+    dt = time.perf_counter() - t
+    if prob.status not in ("optimal", "optimal_inaccurate") or p.value is None:
+        return None, None, prob.status, dt
+    return (p.value.copy(), q.value.copy(), prob.status, dt) if full else (p.value[0].copy(), q.value[0].copy(), prob.status, dt)
+
+def build_block_matrices(x0n, xi_hat):
+    # ŷ = â + B̂·û ;  y_j = C·Φ(j,0)·x0 + Σ_i C·Φ(j,i+1)·B_i·u_i  (добутки матриць переходу)
+    H = xi_hat.shape[0]
+    F, S = np.eye(NX), np.zeros((NX, NU * H))
+    a_hat, B_hat = np.zeros(H), np.zeros((H, NU * H))
+    for j in range(H):
+        Aj, Bj = build_A(xi_hat[j]), build_B(xi_hat[j])
+        S = Aj @ S; S[:, j * NU:(j + 1) * NU] += Bj
+        F = Aj @ F
+        a_hat[j] = (C @ F @ x0n).item(); B_hat[j] = (C @ S).ravel()
+    return a_hat, B_hat
+
+def solve_unconstrained(x0n, xi_hat, rq):
+    # û* = -H⁻¹ f, H = B̂ᵀB̂ + (R/Q)·I, f = B̂ᵀ(â − g)
+    H = xi_hat.shape[0]
+    a_hat, B_hat = build_block_matrices(x0n, xi_hat)
+    g = (1 + RHO_STEP) ** np.arange(1, H + 1)
+    return -np.linalg.solve(B_hat.T @ B_hat + rq * np.eye(NU * H), B_hat.T @ (a_hat - g))
+
+def make_feasible(x, p, q):
+    # страховка від похибки солвера: p,q>=0, неттінг, без шортів і плеча
+    p, q = np.maximum(p, 0.0), np.maximum(q, 0.0)
+    m = np.minimum(p, q); p, q = p - m, q - m
+    q = np.minimum(q, x[:N_ASSETS])
+    avail, need = x[N_ASSETS] + (1 - BETA) * q.sum(), (1 + ALPHA) * p.sum()
+    if need > avail:
+        p = p * (max(avail, 0.0) / need)
+    tiny = 1e-9 * x.sum(); p[p < tiny] = 0.0; q[q < tiny] = 0.0
+    return p, q
+
+def run_mpc(forecast_fn, Np, rq, k_start, k_end, mode="qp"):
+    # forecast_fn(k, H) -> масив (H, 22) прогнозу ξ(k..k+H-1). Реальний портфель ЗАВЖДИ йде за істинними XI.
+    x = np.zeros(NX); x[-1] = Y0
+    Xh, Ph, Qh, fees, tms, fails = [x.copy()], [], [], [], [], 0
+    for k in range(k_start, k_end):
+        H, y = min(Np, k_end - k), x.sum()
+        if y <= 0:
+            print(f"!!! капітал <= 0 на кроці k={k}"); break
+        xi_hat, x0n = np.asarray(forecast_fn(k, H), float), x / y
+        if mode == "qp":
+            p0, q0, _, dt = solve_qp(x0n, xi_hat, rq); tms.append(dt)
+            if p0 is None:
+                p0, q0, fails = np.zeros(N_ASSETS), np.zeros(N_ASSETS), fails + 1
+            p, q = make_feasible(x0n, p0, q0)
+        else:
+            u = solve_unconstrained(x0n, xi_hat, rq); p, q = u[:N_ASSETS], u[N_ASSETS:NU]     # беремо лише перший блок u(k); шорти/плече дозволені
+        p, q = p * y, q * y
+        fees.append(ALPHA * np.abs(p).sum() + BETA * np.abs(q).sum())
+        x = step_matrix(x, np.concatenate([p, q]), XI[k])
+        Xh.append(x.copy()); Ph.append(p); Qh.append(q)
+    Xh = np.array(Xh)
+    return dict(Y=Xh.sum(1), X=Xh, P=np.array(Ph), Q=np.array(Qh), fees=np.array(fees), t=np.array(tms), fails=fails)
+
+def run_buy_hold(k_start, k_end):
+    # рівні частки у 22 активи на k_start, одна комісія α, без ребалансування
+    x = np.zeros(NX); x[-1] = Y0; Xh, fees = [x.copy()], []
+    p0 = np.full(N_ASSETS, Y0 / (N_ASSETS * (1 + ALPHA)))
+    for k in range(k_start, k_end):
+        u = np.concatenate([p0, np.zeros(N_ASSETS)]) if k == k_start else np.zeros(NU)
+        fees.append(ALPHA * p0.sum() if k == k_start else 0.0)
+        x = step_matrix(x, u, XI[k]); Xh.append(x.copy())
+    Xh = np.array(Xh)
+    return dict(Y=Xh.sum(1), X=Xh, P=None, Q=None, fees=np.array(fees), t=np.array([]), fails=0)
+
+def metrics(res, name):
+    Y = res["Y"]; ex = Y[1:] / Y[:-1] - 1 - R_STEP                        # надлишкова дохідність понад інфляцію
+    turn = np.nan if res["P"] is None else np.mean((np.abs(res["P"]).sum(1) + np.abs(res["Q"]).sum(1)) / Y[:-1]) * 100
+    return {"Стратегія": name, "y(T), $": Y[-1], "Дохідність, %": (Y[-1] / Y[0] - 1) * 100,
+            "Шарп (річн.)": ex.mean() / (ex.std(ddof=1) + 1e-15) * np.sqrt(TRADING_DAYS),
+            "Макс. просідання, %": (Y / np.maximum.accumulate(Y) - 1).min() * 100,
+            "Оборот/день, %": turn, "Комісії, $": res["fees"].sum(), "Збоїв QP": res["fails"]}
+
+fc_perfect = lambda k, H: XI[k:k + H]            # «ідеальний прогноз»: істинні ξ(k..k+H-1)
+print("Ядро MPC визначено.")
+--- OUTPUT ---
+Ядро MPC визначено.
+
+
+=== CELL 10 (code) ===
+# ============================ 2.3. НАЛАШТУВАННЯ R/Q, ВЕРИФІКАЦІЯ, СИМУЛЯЦІЯ ============================
+# (a) чутливість до R/Q — лише на вікні розігріву k = 0..W-1 (тестову частину не чіпаємо)
+rows = []
+for rq in RQ_GRID:
+    r = run_mpc(fc_perfect, NP_MAIN, rq, 0, W)
+    ref = Y0 * (1 + RHO_STEP) ** np.arange(len(r["Y"]))
+    rows.append({"R/Q": rq, "RMSE до уставки": np.sqrt(np.mean((r["Y"] / ref - 1) ** 2)),
+                 "Оборот/день": np.mean((np.abs(r["P"]).sum(1) + np.abs(r["Q"]).sum(1)) / r["Y"][:-1]),
+                 "y(W), $": r["Y"][-1], "Збоїв": r["fails"]})
+tune_df = pd.DataFrame(rows); save_table(tune_df, "C_tuning_RQ.csv")
+print("R/Q на вікні розігріву (баланс «точність стеження» ↔ «оборот»); базове R/Q = %g (Q=100, R=10)" % RQ)
+print(tune_df.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
+
+# (b) верифікація побудови MPC
+x_w = np.zeros(NX); x_w[-1] = 1.0; H = NP_MAIN; xi_w = XI[W:W + H]
+a_hat, B_hat = build_block_matrices(x_w, xi_w)
+u_rand = RNG.uniform(0, 0.05, NU * H); xs, y_seq = x_w.copy(), []
+for j in range(H):
+    xs = step_matrix(xs, u_rand[j * NU:(j + 1) * NU], xi_w[j]); y_seq.append(xs.sum())
+e1 = np.abs(a_hat + B_hat @ u_rand - np.array(y_seq)).max()
+print(f"\nV1: |ŷ блоковий − ŷ послідовний| = {e1:.2e}"); assert e1 < 1e-12
+
+g_h = (1 + RHO_STEP) ** np.arange(1, H + 1)
+Jf = lambda u, rq: float(np.sum((a_hat + B_hat @ u - g_h) ** 2) + rq * np.sum(u ** 2))
+u_an = solve_unconstrained(x_w, xi_w, RQ)
+p_f, q_f, st, _ = solve_qp(x_w, xi_w, RQ, constrained=False, full=True)
+u_qp = np.concatenate([np.concatenate([p_f[j], q_f[j]]) for j in range(H)])
+gap = (Jf(u_qp, RQ) - Jf(u_an, RQ)) / Jf(np.zeros(NU * H), RQ); rel = np.linalg.norm(u_an - u_qp) / np.linalg.norm(u_an)
+print(f"V2: аналітика vs QP без обмежень (R/Q={RQ:g}, статус {st}): відн. різниця u = {rel:.2e}, розрив J/J(0) = {gap:.2e} "
+      f"-> {'OK' if gap < 1e-6 and rel < 1e-3 else 'ПЕРЕВІРИТИ (допуски солвера)'}")
+p_c, q_c, st, _ = solve_qp(x_w, xi_w, RQ, constrained=True, full=True); Xv = get_qp(H, True)[-1].value
+print(f"V3: QP з обмеженнями: min p = {p_c.min():.1e}, min q = {q_c.min():.1e}, min стан = {Xv.min():.1e} (статус {st})")
+assert min(p_c.min(), q_c.min(), Xv.min()) > -1e-6
+
+# (c) основні симуляції на тестовій частині k = W..K-1 (однаковий старт у всіх)
+print(f"\nСимуляція k = {W}..{K - 1} ({K - W} кроків), R/Q = {RQ:g}")
+t0 = time.perf_counter()
+RESULTS[f"MPC-QP, Np={NP_MAIN} (ідеальний прогноз)"] = run_mpc(fc_perfect, NP_MAIN, RQ, W, K, "qp")
+RESULTS[f"MPC-QP, Np={NP_ALT} (ідеальний прогноз)"]  = run_mpc(fc_perfect, NP_ALT,  RQ, W, K, "qp")
+RESULTS[f"Аналітика без обмежень, Np={NP_MAIN}"]   = run_mpc(fc_perfect, NP_MAIN, RQ, W, K, "analytic")
+RESULTS["Buy & Hold"] = run_buy_hold(W, K)
+print(f"час: {time.perf_counter() - t0:.0f} с")
+
+KEY_IDEAL = f"MPC-QP, Np={NP_MAIN} (ідеальний прогноз)"
+KEY_AN    = f"Аналітика без обмежень, Np={NP_MAIN}"
+n_t = K - W
+y_cash, y_target = Y0 * (1 - R_STEP) ** n_t, Y0 * (1 + RHO_STEP) ** n_t
+met = pd.DataFrame([metrics(r, n) for n, r in RESULTS.items()]); save_table(met, "C_metrics.csv")
+print(met.to_string(index=False, float_format=lambda v: f"{v:,.3f}"))
+print(f"\nОрієнтири: уставка {y_target:,.0f} $ | лише кеш (інфляція) {y_cash:,.0f} $")
+
+Xa, Ya = RESULTS[KEY_AN]["X"], RESULTS[KEY_AN]["Y"]; w_an = Xa[:, :N_ASSETS] / Ya[:, None]
+print(f"Аналітика: мін. частка активу = {w_an.min():.2f}·y, макс. плече Σ|x_i|/y = {np.abs(w_an).sum(1).max():.1f}, "
+      f"шорти на {np.mean(w_an.min(1) < -1e-9) * 100:.0f} % кроків (нереалістично -> потрібен QP з обмеженнями)")
+met
+--- OUTPUT ---
+R/Q на вікні розігріву (баланс «точність стеження» ↔ «оборот»); базове R/Q = 0.1 (Q=100, R=10)
+   R/Q  RMSE до уставки  Оборот/день   y(W), $  Збоїв
+ 1e-06        3.466e-06      0.02878 1.021e+05      0
+ 1e-05         5.89e-05      0.02516 1.021e+05      0
+0.0001        0.0002789      0.01849  1.02e+05      0
+ 0.001        0.0005403      0.01326  1.02e+05      0
+  0.01          0.00083     0.009368 1.019e+05      0
+   0.1         0.001988     0.006158 1.018e+05      0
+     1         0.004368     0.003503 1.014e+05      0
+
+V1: |ŷ блоковий − ŷ послідовний| = 4.44e-16
+V2: аналітика vs QP без обмежень (R/Q=0.1, статус optimal): відн. різниця u = 1.06e-06, розрив J/J(0) = 3.81e-15 -> OK
+V3: QP з обмеженнями: min p = -8.3e-09, min q = -7.9e-09, min стан = -1.1e-07 (статус optimal)
+
+Симуляція k = 60..433 (374 кроків), R/Q = 0.1
+час: 116 с
+                        Стратегія     y(T), $  Дохідність, %  Шарп (річн.)  Макс. просідання, %  Оборот/день, %  Комісії, $  Збоїв QP
+MPC-QP, Np=20 (ідеальний прогноз) 112,128.524         12.129         3.586               -0.143           0.711     141.909         0
+MPC-QP, Np=48 (ідеальний прогноз) 112,172.583         12.173         3.676               -0.149           0.691     137.873         0
+    Аналітика без обмежень, Np=20 113,264.329         13.264        10.575               -0.060           0.559     111.221         0
+                       Buy & Hold 138,322.781         38.323         0.640              -42.699             NaN      49.975         0
+
+Орієнтири: уставка 113,644 $ | лише кеш (інфляція) 93,014 $
+Аналітика: мін. частка активу = -0.01·y, макс. плече Σ|x_i|/y = 0.1, шорти на 100 % кроків (нереалістично -> потрібен QP з обмеженнями)
+
+                           Стратегія        y(T), $  Дохідність, %  \
+0  MPC-QP, Np=20 (ідеальний прогноз)  112128.524496      12.128524   
+1  MPC-QP, Np=48 (ідеальний прогноз)  112172.583383      12.172583   
+2      Аналітика без обмежень, Np=20  113264.329378      13.264329   
+3                         Buy & Hold  138322.781145      38.322781   
+
+   Шарп (річн.)  Макс. просідання, %  Оборот/день, %  Комісії, $  Збоїв QP  
+0      3.585834            -0.143293        0.711149  141.909432         0  
+1      3.675665            -0.148855        0.690818  137.873076         0  
+2     10.574755            -0.060163        0.558774  111.221478         0  
+3      0.640350           -42.699276             NaN   49.975012         0  
+
+=== CELL 11 (code) ===
+# ============================ 2.3. ГРАФІКИ ============================
+main = RESULTS[KEY_IDEAL]; ref_g = Y0 * (1 + RHO_STEP) ** np.arange(len(main["Y"]))
+fig, ax = plt.subplots(1, 2, figsize=(16, 5))
+for n, r in RESULTS.items():
+    ax[0].plot(DATES[:len(r["Y"])], r["Y"], lw=1.4, label=n)
+    ax[1].plot(DATES[:len(r["Y"])], (r["Y"] / np.maximum.accumulate(r["Y"]) - 1) * 100, lw=1.1, label=n)
+ax[0].plot(DATES, ref_g, "k--", lw=1.2, label="уставка Y0(1+ρ)^t"); ax[0].set_yscale("log")
+ax[0].set_title("Еволюція капіталу y(k), USD"); ax[1].set_title("Просідання, %")
+for a in ax: a.legend(fontsize=8); a.tick_params(axis="x", rotation=30)
+save_fig("C1_capital.png")
+
+wq = main["X"] / main["Y"][:, None]; net = (main["P"] - main["Q"]) / main["Y"][:-1, None]
+fig, ax = plt.subplots(1, 2, figsize=(17, 6))
+im = ax[0].imshow(wq.T, aspect="auto", cmap="viridis", vmin=0, vmax=max(.3, np.percentile(wq, 99)), extent=[0, len(wq), NX - .5, -.5])
+ax[0].set_yticks(range(NX)); ax[0].set_yticklabels(TICKERS + ["КЕШ"], fontsize=7); ax[0].set_title("Частки портфеля x_i/y (MPC-QP)")
+lim = max(1e-6, np.percentile(np.abs(net), 99))
+im2 = ax[1].imshow(net.T, aspect="auto", cmap="RdBu_r", vmin=-lim, vmax=lim, extent=[0, len(net), N_ASSETS - .5, -.5])
+ax[1].set_yticks(range(N_ASSETS)); ax[1].set_yticklabels(TICKERS, fontsize=7); ax[1].set_title("Сигнали: (p − q)/y  (червоний = купівля, синій = продаж)")
+for a, i_ in zip(ax, (im, im2)): a.set_xlabel("крок t = k − W"); plt.colorbar(i_, ax=a, fraction=.03); a.grid(False)
+save_fig("C2_weights_signals.png")
+
+fig, ax = plt.subplots(1, 3, figsize=(17, 4.5))
+ax[0].semilogx(tune_df["R/Q"], tune_df["RMSE до уставки"], "o-"); ax[0].set_title("Похибка стеження vs R/Q (розігрів)")
+ax[1].semilogx(tune_df["R/Q"], tune_df["Оборот/день"] * 100, "o-", color="darkorange"); ax[1].set_title("Оборот/день, % vs R/Q")
+for a in ax[:2]: a.axvline(RQ, color="r", ls="--"); a.set_xlabel("R/Q")
+ax[2].plot(DATES[:len(Xa)], np.abs(w_an).sum(1), label="плече Σ|x_i|/y"); ax[2].plot(DATES[:len(Xa)], w_an.min(1), label="мін. частка активу")
+ax[2].axhline(1, color="k", ls=":"); ax[2].axhline(0, color="k", ls=":"); ax[2].legend(); ax[2].set_title("Аналітика без обмежень: плече та шорти")
+ax[2].tick_params(axis="x", rotation=30)
+save_fig("C3_tuning_unconstrained.png")
+--- OUTPUT ---
+<Figure size 1600x500 with 2 Axes>
+<Figure size 1700x600 with 4 Axes>
+<Figure size 1700x450 with 3 Axes>
+
+=== CELL 12 (markdown) ===
+## 3. Чутливість до якості прогнозу («чорна скринька»)
+
+Об'єкт **завжди** розвивається за істинними $\xi_i(k)$; зашумлений прогноз подається **лише всередину регулятора**:
+$\tilde\xi_i(k)=\xi_i(k)+\delta+\sigma_i\varepsilon_i(k)$, $\varepsilon\sim\mathcal N(0,1)$, $\sigma_i=s\cdot\sigma_{\xi,i}$.
+Ефективність: $E=\dfrac{y(T)-y_{\text{кеш}}}{y_{\text{ідеал}}-y_{\text{кеш}}}$ ($E=1$ — як за ідеального прогнозу, $E=0$ — як «лежати в кеші»).
+Для гауссівських величин $\mathrm{DA}\approx \tfrac12+\tfrac1\pi\arcsin\!\big(1/\sqrt{1+s^2}\big)$.
+Результати прогонів записуються в CSV-чекпоінт — перерваний розрахунок продовжиться з того самого місця.
+
+=== CELL 13 (code) ===
+# ============================ 3.1–3.3. МОНТЕ-КАРЛО ============================
+sig_xi  = XI.std(axis=0, ddof=1)               # власна волатильність кожного активу
+sig_med = float(np.median(sig_xi))             # шкала для зсуву δ = d·медіана(σ_ξ)
+y_bh    = RESULTS["Buy & Hold"]["Y"][-1]
+RUNS_CSV = RES_DIR / f"D_mc_runs_RQ{RQ:g}_Np{NP_MAIN}{'_quick' if QUICK else ''}.csv"
+
+def noisy_forecast(s, d, rep):
+    rng = np.random.default_rng(np.random.SeedSequence([SEED, int(round(s * 1000)), int(round((d + 10) * 1000)), rep]))
+    return XI + d * sig_med + (s * sig_xi)[None, :] * rng.standard_normal(XI.shape)
+
+plan  = [(0.0, 0.0, 0)] + [(0.0, d, 0) for d in D_GRID if d != 0]                          # ідеал і чистий зсув
+plan += [(s, 0.0, r) for s in S_GRID + [S_EXT] for r in range(N_REP_SIGMA)]                # чистий шум
+plan += [(s, d, r) for s in S_GRID for d in D_GRID if d != 0 for r in range(N_REP_GRID)]   # шум + зсув
+
+rows = pd.read_csv(RUNS_CSV).to_dict("records") if RUNS_CSV.exists() else []
+done = {(round(x["s"], 6), round(x["d"], 6), int(x["rep"])) for x in rows}
+todo = [p for p in plan if (round(p[0], 6), round(p[1], 6), p[2]) not in done]
+print(f"σ_ξ медіана = {sig_med * 100:.2f} %/день | прогонів у плані {len(plan)}, уже виконано {len(plan) - len(todo)}, залишилось {len(todo)}")
+
+t_all = time.perf_counter()
+for n, (s, d, rep) in enumerate(todo, 1):
+    XIt = noisy_forecast(s, d, rep); t0 = time.perf_counter()
+    r = run_mpc(lambda k, H, XIt=XIt: XIt[k:k + H], NP_MAIN, RQ, W, K, "qp")
+    m = metrics(r, "")
+    rows.append(dict(s=round(s, 6), d=round(d, 6), rep=rep, yT=m["y(T), $"], sharpe=m["Шарп (річн.)"], mdd=m["Макс. просідання, %"],
+                     turn=m["Оборот/день, %"], fails=r["fails"], da=float(np.mean((XI[W:K] > 0) == (XIt[W:K] > 0))),
+                     rmse=float(np.sqrt(np.mean((XIt[W:K] - XI[W:K]) ** 2))), sec=time.perf_counter() - t0))
+    pd.DataFrame(rows).to_csv(RUNS_CSV, index=False)                                       # чекпоінт
+    if n <= 3 or n % 10 == 0:
+        print(f"[{n}/{len(todo)}] s={s:g} d={d:+g} rep={rep}: y(T)={rows[-1]['yT']:,.0f} $, DA={rows[-1]['da']:.3f}, "
+              f"{rows[-1]['sec']:.0f} с/прогін | усього {time.perf_counter() - t_all:.0f} с")
+
+df = pd.DataFrame(rows)
+agg = df.groupby(["s", "d"]).agg(yT=("yT", "mean"), yT_sd=("yT", "std"), sharpe=("sharpe", "mean"), da=("da", "mean"),
+                                 rmse=("rmse", "mean"), turn=("turn", "mean"), fails=("fails", "sum"), n=("yT", "size")).reset_index()
+y_ideal = float(agg.loc[(agg.s == 0) & (agg.d == 0), "yT"].iloc[0])
+agg["E"] = (agg["yT"] - y_cash) / (y_ideal - y_cash)
+sw  = agg[np.isclose(agg["d"], 0)].sort_values("s").reset_index(drop=True)
+sw["DA_теор"] = 0.5 + np.arcsin(1 / np.sqrt(1 + sw["s"] ** 2)) / np.pi
+dsw = agg[np.isclose(agg["s"], 0)].sort_values("d").reset_index(drop=True)
+save_table(agg, "D_aggregated.csv")
+
+print(f"\nОрієнтири: ідеал {y_ideal:,.0f} $ | уставка {y_target:,.0f} $ | кеш {y_cash:,.0f} $ | Buy&Hold {y_bh:,.0f} $")
+print("\nЗалежність від σ (δ = 0):")
+print(sw[["s", "n", "yT", "yT_sd", "sharpe", "E", "da", "DA_теор", "rmse", "turn", "fails"]].to_string(index=False, float_format=lambda v: f"{v:,.4g}"))
+print("\nЗалежність від зсуву δ (σ = 0; d — в одиницях медіани σ_ξ):")
+print(dsw[["d", "yT", "sharpe", "E", "da", "rmse", "turn"]].to_string(index=False, float_format=lambda v: f"{v:,.4g}"))
+
+def crossing(x, y, level):
+    for i in range(1, len(x)):
+        if (y[i - 1] - level) * (y[i] - level) <= 0 and y[i] != y[i - 1]:
+            return float(x[i - 1] + (level - y[i - 1]) * (x[i] - x[i - 1]) / (y[i] - y[i - 1]))
+    return np.nan
+
+print("\nПОРОГИ ДЕГРАДАЦІЇ (лінійна інтерполяція за сіткою σ)")
+thr = []
+for lvl in (0.5, 0.0):
+    s_star = crossing(sw["s"].values, sw["E"].values, lvl)
+    if np.isnan(s_star):
+        print(f"E = {lvl}: у межах сітки (до s = {sw['s'].max():g}) не досягнуто"); continue
+    da_s, rm_s = np.interp(s_star, sw["s"], sw["da"]), np.interp(s_star, sw["s"], sw["rmse"])
+    print(f"E = {lvl}: σ* = {s_star:.2f}·σ_ξ | DA* = {da_s:.3f} | RMSE* = {rm_s * 100:.2f} %/день ({rm_s / sig_xi.mean():.2f}·σ_ξ сер.)")
+    thr.append(dict(E=lvl, s_star=s_star, DA_star=da_s, RMSE_star=rm_s))
+THR = pd.DataFrame(thr); save_table(THR, "D_thresholds.csv")
+
+slope, icpt = np.polyfit(df["da"], df["yT"], 1)
+r2 = 1 - np.sum((df["yT"] - (slope * df["da"] + icpt)) ** 2) / np.sum((df["yT"] - df["yT"].mean()) ** 2)
+print(f"\nРегресія y(T) на DA (усі прогони): y = {icpt:,.0f} + {slope:,.0f}·DA, R² = {r2:.2f}")
+if len(THR):
+    print("\nВИМОГИ ДО ПРОГНОЗУ: регулятор зберігає ≥ 50 % ефекту ідеального прогнозу, доки "
+          f"DA ≳ {THR.DA_star.iloc[0]:.2f} і RMSE ≲ {THR.RMSE_star.iloc[0] * 100:.2f} %/день; при DA ≈ 0.5 (шум ≫ сигналу) ефект зникає.")
+    # Вплив горизонту прогнозу Np за фіксованого шуму (s = 0.5, d = 0)
+XIt_half = noisy_forecast(0.5, 0.0, 0)
+np_rows = []
+for np_val in (5, 10, 20, 48):
+    r_np = run_mpc(lambda k, H, XIt=XIt_half: XIt[k:k + H], np_val, RQ, W, K, "qp")
+    m_np = metrics(r_np, f"Np={np_val}")
+    np_rows.append({"Np": np_val, "y(T), $": m_np["y(T), $"],
+                    "E": (m_np["y(T), $"] - y_cash) / (y_ideal - y_cash),
+                    "Шарп (річн.)": m_np["Шарп (річн.)"], "Оборот/день, %": m_np["Оборот/день, %"]})
+np_df = pd.DataFrame(np_rows); save_table(np_df, "D_horizon_noise.csv")
+print("\nВплив горизонту Np за зашумленого прогнозу (s=0.5, δ=0; відмінності при Np ≥ 10 у межах розкиду однієї реалізації шуму):")
+print(np_df.to_string(index=False, float_format=lambda v: f"{v:,.4g}"))
+
+# Додаткові пороги для пояснювальної записки (інтерполяція за вже обчисленою таблицею agg)
+s_01 = crossing(sw["s"].values, sw["E"].values, 0.1)
+if np.isfinite(s_01):
+    print(f"\nПоріг E = 0.1 (шум, δ = 0): σ* = {s_01:.2f}·σ_ξ | DA* = {np.interp(s_01, sw['s'], sw['da']):.3f} | "
+          f"RMSE* = {np.interp(s_01, sw['s'], sw['rmse']) * 100:.2f} %/день")
+
+d_pos = dsw[dsw["d"] >= 0].sort_values("d")
+d_star = crossing(d_pos["d"].values, d_pos["E"].values, 0.5)
+if np.isfinite(d_star):
+    print(f"Поріг за додатним зміщенням (E = 0.5, σ = 0): d* = +{d_star:.3f}·σ_ξ_мед (δ* ≈ +{d_star * sig_med * 100:.2f} %/день)")
+--- OUTPUT ---
+σ_ξ медіана = 2.79 %/день | прогонів у плані 261, уже виконано 0, залишилось 261
+[1/261] s=0 d=+0 rep=0: y(T)=112,128 $, DA=1.000, 10 с/прогін | усього 10 с
+[2/261] s=0 d=-1 rep=0: y(T)=125,679 $, DA=0.639, 25 с/прогін | усього 35 с
+[3/261] s=0 d=-0.5 rep=0: y(T)=121,942 $, DA=0.765, 19 с/прогін | усього 53 с
+[10/261] s=0 d=+0.5 rep=0: y(T)=95,046 $, DA=0.764, 12 с/прогін | усього 141 с
+[20/261] s=0.25 d=+0 rep=3: y(T)=110,308 $, DA=0.904, 11 с/прогін | усього 248 с
+[30/261] s=0.88 d=+0 rep=3: y(T)=102,224 $, DA=0.741, 11 с/прогін | усього 367 с
+[40/261] s=2 d=+0 rep=3: y(T)=96,195 $, DA=0.626, 16 с/прогін | усього 502 с
+[50/261] s=10 d=+0 rep=3: y(T)=93,217 $, DA=0.515, 61 с/прогін | усього 924 с
+[60/261] s=0.1 d=-0.1 rep=2: y(T)=116,594 $, DA=0.937, 14 с/прогін | усього 1150 с
+[70/261] s=0.1 d=+0.02 rep=0: y(T)=110,353 $, DA=0.959, 12 с/прогін | усього 1278 с
+[80/261] s=0.1 d=+1 rep=1: y(T)=93,941 $, DA=0.647, 17 с/прогін | усього 1398 с
+[90/261] s=0.25 d=-0.1 rep=2: y(T)=114,688 $, DA=0.892, 18 с/прогін | усього 1556 с
+[100/261] s=0.25 d=+0.02 rep=0: y(T)=109,132 $, DA=0.896, 12 с/прогін | усього 1674 с
+[110/261] s=0.25 d=+1 rep=1: y(T)=93,944 $, DA=0.649, 17 с/прогін | усього 1798 с
+[120/261] s=0.5 d=-0.1 rep=2: y(T)=110,572 $, DA=0.822, 10 с/прогін | усього 1940 с
+[130/261] s=0.5 d=+0.02 rep=0: y(T)=106,354 $, DA=0.824, 13 с/прогін | усього 2066 с
+[140/261] s=0.5 d=+1 rep=1: y(T)=93,859 $, DA=0.658, 20 с/прогін | усього 2205 с
+[150/261] s=0.88 d=-0.1 rep=2: y(T)=103,699 $, DA=0.739, 11 с/прогін | усього 2344 с
+[160/261] s=0.88 d=+0.02 rep=0: y(T)=101,700 $, DA=0.740, 13 с/прогін | усього 2467 с
+[170/261] s=0.88 d=+1 rep=1: y(T)=93,851 $, DA=0.657, 18 с/прогін | усього 2621 с
+[180/261] s=1 d=-0.1 rep=2: y(T)=103,389 $, DA=0.723, 13 с/прогін | усього 2742 с
+[190/261] s=1 d=+0.02 rep=0: y(T)=100,823 $, DA=0.725, 10 с/прогін | усього 2861 с
+[200/261] s=1 d=+1 rep=1: y(T)=93,756 $, DA=0.649, 23 с/прогін | усього 3021 с
+[210/261] s=2 d=-0.1 rep=2: y(T)=97,491 $, DA=0.630, 21 с/прогін | усього 3181 с
+[220/261] s=2 d=+0.02 rep=0: y(T)=96,377 $, DA=0.627, 18 с/прогін | усього 3346 с
+[230/261] s=2 d=+1 rep=1: y(T)=93,839 $, DA=0.618, 19 с/прогін | усього 3526 с
+[240/261] s=5 d=-0.1 rep=2: y(T)=93,815 $, DA=0.563, 27 с/прогін | усього 3800 с
+[250/261] s=5 d=+0.02 rep=0: y(T)=93,784 $, DA=0.561, 28 с/прогін | усього 4067 с
+[260/261] s=5 d=+1 rep=1: y(T)=93,470 $, DA=0.545, 28 с/прогін | усього 4328 с
+
+Орієнтири: ідеал 112,128 $ | уставка 113,644 $ | кеш 93,014 $ | Buy&Hold 138,323 $
+
+Залежність від σ (δ = 0):
+   s  n        yT  yT_sd  sharpe       E     da  DA_теор     rmse   turn  fails
+   0  1 1.121e+05    NaN   3.586       1      1        1        0 0.7111      0
+ 0.1  5 1.118e+05  158.6   3.372  0.9845   0.96   0.9683 0.004001 0.7051      0
+0.25  5 1.104e+05  180.3   2.276  0.9089 0.9018    0.922  0.01003 0.6715      0
+ 0.5  5 1.071e+05  570.1 -0.3314  0.7377 0.8231   0.8524  0.01978 0.6173      0
+0.88  5 1.024e+05  280.7  -4.866  0.4912 0.7404   0.7703   0.0352 0.5208      0
+   1  5 1.012e+05  150.5  -6.284  0.4265 0.7202     0.75  0.04005 0.4805      0
+   2  5 9.671e+04  369.8  -14.98  0.1936 0.6292   0.6476  0.08053 0.3288      0
+   5  5 9.397e+04  82.99  -40.75 0.05015 0.5587   0.5628    0.202 0.1683      0
+  10  5 9.331e+04  58.42  -101.5 0.01535 0.5281   0.5317   0.4032 0.1039      0
+
+Залежність від зсуву δ (σ = 0; d — в одиницях медіани σ_ξ):
+     d        yT  sharpe       E     da      rmse    turn
+    -1 1.257e+05    7.76   1.709 0.6394   0.02791   1.069
+  -0.5 1.219e+05   7.837   1.513 0.7651   0.01396  0.9855
+  -0.1 1.169e+05   6.492   1.251  0.948  0.002791  0.8555
+ -0.02 1.135e+05   4.485    1.07 0.9899 0.0005583  0.7487
+-0.005 1.125e+05   3.828   1.018 0.9982 0.0001396  0.7213
+     0 1.121e+05   3.586       1      1         0  0.7111
+ 0.005 1.118e+05   3.331  0.9811 0.9953 0.0001396  0.6998
+  0.02 1.106e+05   2.495   0.921 0.9868 0.0005583  0.6638
+   0.1 1.043e+05  -3.122   0.588 0.9448  0.002791  0.4874
+   0.5 9.505e+04  -30.69  0.1063 0.7639   0.01396  0.1603
+     1 9.396e+04  -59.72 0.04957 0.6473   0.02791 0.08546
+
+ПОРОГИ ДЕГРАДАЦІЇ (лінійна інтерполяція за сіткою σ)
+E = 0.5: σ* = 0.87·σ_ξ | DA* = 0.743 | RMSE* = 3.47 %/день (1.00·σ_ξ сер.)
+E = 0.0: у межах сітки (до s = 10) не досягнуто
+
+Регресія y(T) на DA (усі прогони): y = 72,489 + 41,724·DA, R² = 0.40
+
+ВИМОГИ ДО ПРОГНОЗУ: регулятор зберігає ≥ 50 % ефекту ідеального прогнозу, доки DA ≳ 0.74 і RMSE ≲ 3.47 %/день; при DA ≈ 0.5 (шум ≫ сигналу) ефект зникає.
+
+Вплив горизонту Np за зашумленого прогнозу (s=0.5, δ=0):
+ Np   y(T), $      E  Шарп (річн.)  Оборот/день, %
+  5 1.055e+05 0.6552        -1.853          0.6124
+ 10 1.065e+05 0.7051       -0.8921          0.6395
+ 20 1.067e+05 0.7185       -0.6653          0.6184
+ 48 1.069e+05 0.7241       -0.5815           0.599
+
+
+=== CELL 14 (code) ===
+# ============================ 3. ГРАФІКИ МОНТЕ-КАРЛО ============================
+fig, ax = plt.subplots(2, 2, figsize=(15, 10))
+a = ax[0, 0]
+a.errorbar(sw["s"], sw["yT"], yerr=sw["yT_sd"].fillna(0), marker="o", capsize=3, label="MPC, δ=0 (середнє ± σ)")
+for v, c, l in [(y_target, "k", "уставка"), (y_ideal, "g", "ідеальний прогноз"), (y_cash, "r", "лише кеш"), (y_bh, "purple", "Buy & Hold")]:
+    a.axhline(v, color=c, ls="--", lw=1, label=f"{l}: {v:,.0f}")
+a.set_title("y(T) vs σ/σ_ξ"); a.set_xlabel("s"); a.legend(fontsize=8)
+ax[0, 1].plot(sw["s"], sw["sharpe"], "o-", color="darkorange"); ax[0, 1].set_title("Шарп (r_f = інфляція) vs σ/σ_ξ"); ax[0, 1].set_xlabel("s")
+cols = [0.0] + S_GRID
+piv = agg.pivot(index="d", columns="s", values="yT").reindex(index=D_GRID, columns=cols)
+a = ax[1, 0]; im = a.imshow(piv.values, aspect="auto", cmap="RdYlGn", origin="lower"); a.grid(False)
+a.set_xticks(range(len(cols))); a.set_xticklabels([f"{c:g}" for c in cols]); a.set_yticks(range(len(D_GRID))); a.set_yticklabels([f"{d:+g}" for d in D_GRID])
+for i in range(len(D_GRID)):
+    for j in range(len(cols)):
+        if np.isfinite(piv.values[i, j]): a.text(j, i, f"{piv.values[i, j] / 1000:.1f}k", ha="center", va="center", fontsize=8)
+a.set_title("Середнє y(T): зсув δ (рядки) × шум σ (стовпці)"); a.set_xlabel("s"); a.set_ylabel("d = δ/медіана σ_ξ"); plt.colorbar(im, ax=a, fraction=.046)
+a = ax[1, 1]; sc = a.scatter(df["da"], df["yT"], c=df["s"], cmap="viridis", s=18)
+xs_ = np.linspace(df["da"].min(), 1, 50); a.plot(xs_, slope * xs_ + icpt, "k-", lw=1, label=f"регресія, R²={r2:.2f}")
+a.axhline(y_cash, color="r", ls="--", lw=1, label="лише кеш"); a.set_title("y(T) vs Directional Accuracy"); a.set_xlabel("DA"); a.legend(fontsize=8)
+plt.colorbar(sc, ax=a, fraction=.046, label="s")
+save_fig("D1_noise_sensitivity.png")
+
+fig, ax = plt.subplots(1, 3, figsize=(17, 4.5))
+ax[0].plot(sw["s"], sw["da"], "o-", label="емпірична"); ax[0].plot(sw["s"], sw["DA_теор"], "s--", label="теор. (гаусс)")
+ax[0].axhline(.5, color="k", ls=":"); ax[0].set_title("DA vs σ/σ_ξ (δ=0)"); ax[0].legend()
+ax[1].plot(sw["s"], sw["rmse"] * 100, "o-", color="crimson"); ax[1].set_title("RMSE прогнозу, %/день")
+for s_val, mk in [(0.0, "o-"), (1.0, "s-")]:
+    sub = agg[np.isclose(agg["s"], s_val)].sort_values("d"); ax[2].plot(sub["d"], sub["da"], mk, label=f"s = {s_val:g}")
+ax[2].axhline(.5, color="k", ls=":"); ax[2].set_title("DA vs зсув δ"); ax[2].set_xlabel("d"); ax[2].legend()
+save_fig("D2_DA_RMSE.png")
+--- OUTPUT ---
+<Figure size 1500x1000 with 6 Axes>
+<Figure size 1700x450 with 3 Axes>
+
+=== CELL 15 (markdown) ===
+### 3.4. Керованість
+
+Два способи: (1) повний рядковий ранг $B(k)$ — однокрокова керованість; (2) матриця Калмана $\mathcal C=[B,\,AB,\,A^2B,\dots,A^{22}B]$ та її нестаціонарний аналог
+$[B_{n-1},\,A_{n-1}B_{n-2},\dots,A_{n-1}\cdots A_1B_0]$ із добутками матриць переходу $\Phi$. Очікуємо $\operatorname{rank}=23$ уже на першому блоці $B$.
+
+=== CELL 16 (code) ===
+# ============================ 3.4. КЕРОВАНІСТЬ ============================
+def kalman_matrix(A, B, m):
+    blocks, M = [B], np.eye(A.shape[0])
+    for _ in range(1, m):
+        M = A @ M; blocks.append(M @ B)
+    return np.hstack(blocks)
+
+def ns_blocks(k, n, alpha=ALPHA, beta=BETA):
+    # блоки Φ(k+n, k+j+1)·B(k+j), від останнього кроку до першого
+    blocks, M = [], np.eye(NX)
+    for j in range(n - 1, -1, -1):
+        blocks.append(M @ build_B(XI[k + j], alpha=alpha, beta=beta)); M = M @ build_A(XI[k + j])
+    return blocks
+
+rk = np.linalg.matrix_rank
+smin = lambda M: float(np.linalg.svd(M, compute_uv=False)[-1])
+rows = []
+for label, (al, be) in {"α=β=0.0005": (ALPHA, BETA), "α=β=0": (0.0, 0.0)}.items():
+    A0, B0, bl = build_A(XI[W]), build_B(XI[W], alpha=al, beta=be), ns_blocks(W, NX, al, be)
+    for m in (1, 2, 3, 5, 10, NX):
+        Cs, Cn = kalman_matrix(A0, B0, m), np.hstack(bl[:m])
+        rows.append({"комісії": label, "блоків m": m, "rank Калмана (A,B заморожені)": rk(Cs), "σ_min": smin(Cs),
+                     "rank нестац. (Φ)": rk(Cn), "σ_min нестац.": smin(Cn)})
+ctrl = pd.DataFrame(rows); save_table(ctrl, "D_controllability.csv")
+print(f"Матриця керованості (потрібен ранг {NX}):"); print(ctrl.to_string(index=False, float_format=lambda v: f"{v:.3e}"))
+
+rB, rK, rN = [], [], []
+for k in range(K - NX + 1):
+    A_, B_ = build_A(XI[k]), build_B(XI[k])
+    rB.append(rk(B_)); rK.append(rk(kalman_matrix(A_, B_, NX))); rN.append(rk(np.hstack(ns_blocks(k, NX))))
+print(f"\nПо всіх k = 0..{K - NX}: rank B ∈ [{min(rB)}, {max(rB)}], rank Калмана ∈ [{min(rK)}, {max(rK)}], rank нестац. ∈ [{min(rN)}, {max(rN)}]")
+m_min = {lab: int(sub.loc[sub["rank Калмана (A,B заморожені)"] == NX, "блоків m"].min()) for lab, sub in ctrl.groupby("комісії")}
+print(f"Мінімальне m, за якого rank Калмана = {NX}: {m_min}")
+print("Висновок: із комісіями ранг 23 досягається вже на першому блоці B (однокрокова керованість). Без комісій rank B = 22 "
+      "(рядок кешу лінійно залежний від рядків активів), але матриця Калмана при m ≥ 2 знову має ранг 23 — система керована "
+      "і без комісій, просто не за один крок.")
+--- OUTPUT ---
+Матриця керованості (потрібен ранг 23):
+   комісії  блоків m  rank Калмана (A,B заморожені)     σ_min  rank нестац. (Φ)  σ_min нестац.
+α=β=0.0005         1                             23 6.916e-04                23      7.021e-04
+α=β=0.0005         2                             23 1.586e-02                23      2.810e-02
+α=β=0.0005         3                             23 3.167e-02                23      3.837e-02
+α=β=0.0005         5                             23 7.070e-02                23      7.788e-02
+α=β=0.0005        10                             23 2.018e-01                23      1.350e-01
+α=β=0.0005        23                             23 6.820e-01                23      4.638e-01
+     α=β=0         1                             22 2.711e-16                22      3.093e-16
+     α=β=0         2                             23 1.583e-02                23      2.808e-02
+     α=β=0         3                             23 3.165e-02                23      3.836e-02
+     α=β=0         5                             23 7.068e-02                23      7.787e-02
+     α=β=0        10                             23 2.017e-01                23      1.350e-01
+     α=β=0        23                             23 6.820e-01                23      4.638e-01
+
+По всіх k = 0..411: rank B ∈ [23, 23], rank Калмана ∈ [23, 23], rank нестац. ∈ [23, 23]
+Мінімальне m, за якого rank Калмана = 23: {'α=β=0': 2, 'α=β=0.0005': 1}
+Висновок: із комісіями ранг 23 досягається вже на першому блоці B (однокрокова керованість). Без комісій rank B = 22 (рядок кешу лінійно залежний від рядків активів), але матриця Калмана при m ≥ 2 знову має ранг 23 — система керована і без комісій, просто не за один крок.
+
+
+=== CELL 17 (markdown) ===
+## 4. Класичні моделі прогнозування (без ШІ)
+
+**Вибір моделей.** ADF-тест ($H_0$: одиничний корінь) за логарифмами цін та за дохідностями; Льюнга–Бокса ($H_0$: немає автокореляції); ACF/PACF дохідностей.
+Ціни нестаціонарні ($d=1$), дохідності стаціонарні ($d=0$) → AR/ARMA на дохідностях і ARIMA(1,1,1) на логарифмах цін.
+
+- **AR($p$):** $\xi(k)=c+\sum_{j=1}^p\phi_j\xi(k-j)+e(k)$, оцінка МНК.
+- **ARMA($p,q$):** $\xi(k)=c+\sum\phi_j\xi(k-j)+e(k)+\sum\theta_j e(k-j)$, умовна максимальна правдоподібність.
+- **ARIMA($p,d,q$):** ARMA для $d$-ї різниці; тут для $\ln P$ при $d=1$ прогноз дохідності $\hat\xi=\exp(\Delta\widehat{\ln P})-1$.
+
+**Walk-forward без витоку.** На кроці $k$ використовуються лише $P(0..k)$. Параметри переоцінюються кожні `REFIT_EVERY` днів,
+але **сам прогноз перераховується щодня** за свіжою історією з поточними параметрами (інакше всередині місяця прогноз «застаріває»).
+
+=== CELL 18 (code) ===
+# ============================ 4.1. ADF / ЛЬЮНГА–БОКСА / ACF–PACF ============================
+from statsmodels.tsa.stattools import adfuller, acf, pacf
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tsa.arima.model import ARIMA
+
+LOG_P = np.log(P_MAT)
+
+def stationarity_table(n_ret, tag):
+    rows = []
+    for i, t in enumerate(TICKERS):
+        xi = XI[:n_ret, i]
+        rows.append({"Тикер": t,
+                     f"ADF p (ln P) {tag}": adfuller(LOG_P[:n_ret + 1, i], autolag="AIC")[1],
+                     f"ADF p (ξ) {tag}": adfuller(xi, autolag="AIC")[1],
+                     f"Льюнга–Бокса p (lag 5) {tag}": acorr_ljungbox(xi, lags=[5], return_df=True)["lb_pvalue"].iloc[0]})
+    return pd.DataFrame(rows).set_index("Тикер")
+
+adf_df = stationarity_table(W, f"[вікно W={W}]").join(stationarity_table(K, "[уся вибірка]")).reset_index()
+save_table(adf_df, "E_adf_stationarity.csv")
+c = adf_df.columns
+print(adf_df.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+for tag in (f"[вікно W={W}]", "[уся вибірка]"):
+    print(f"\n{tag}: ln P стаціонарний (p<0.05) у {(adf_df[f'ADF p (ln P) {tag}'] < .05).sum()} із {N_ASSETS} (у решти одиничний корінь -> d=1) | "
+          f"ξ стаціонарна у {(adf_df[f'ADF p (ξ) {tag}'] < .05).sum()} із {N_ASSETS} (d=0) | "
+          f"автокореляція (LB p<0.05) у {(adf_df[f'Льюнга–Бокса p (lag 5) {tag}'] < .05).sum()} із {N_ASSETS}")
+
+NLAGS = 20
+acf_m  = np.mean([acf(XI[:, i], nlags=NLAGS, fft=True)[1:] for i in range(N_ASSETS)], axis=0)
+pacf_m = np.mean([pacf(XI[:, i], nlags=NLAGS)[1:] for i in range(N_ASSETS)], axis=0)
+band = 1.96 / np.sqrt(K)
+fig, ax = plt.subplots(1, 2, figsize=(14, 4))
+for a, v, name in zip(ax, (acf_m, pacf_m), ("ACF", "PACF")):
+    a.bar(range(1, NLAGS + 1), v); a.axhline(band, color="r", ls="--"); a.axhline(-band, color="r", ls="--")
+    a.set_title(f"{name} дохідностей, середнє по 22 активах (червоне — ±1.96/√K)"); a.set_xlabel("лаг")
+save_fig("E_acf_pacf.png")
+--- OUTPUT ---
+  Тикер  ADF p (ln P) [вікно W=60]  ADF p (ξ) [вікно W=60]  Льюнга–Бокса p (lag 5) [вікно W=60]  ADF p (ln P) [уся вибірка]  ADF p (ξ) [уся вибірка]  Льюнга–Бокса p (lag 5) [уся вибірка]
+   NVDA                     0.8511                  0.0000                               0.1865                      0.3714                   0.0000                                0.0104
+   GOOG                     0.4666                  0.0000                               0.1153                      0.4578                   0.0000                                0.8932
+   USAR                     0.0071                  0.0000                               0.7469                      0.2042                   0.0000                                0.2930
+    BHP                     0.1199                  0.0012                               0.0189                      0.6841                   0.0000                                0.1093
+    NEM                     0.1297                  0.0001                               0.1040                      0.3084                   0.0000                                0.2966
+   GOLD                     0.0111                  0.0000                               0.0495                      0.4036                   0.0000                                0.2779
+   SMCI                     0.3950                  0.0000                               0.3581                      0.3900                   0.0000                                0.2324
+   CRDO                     0.9013                  0.0000                               0.5581                      0.2898                   0.0000                                0.4178
+    MDB                     0.7096                  0.0000                               0.4834                      0.2752                   0.0000                                0.4466
+     ZM                     0.6210                  0.0001                               0.1892                      0.0857                   0.0000                                0.1955
+     GS                     0.7123                  0.0000                               0.3653                      0.2922                   0.0000                                0.1213
+     MU                     0.8296                  0.0000                               0.6208                      0.4131                   0.0000                                0.0476
+   FLNC                     0.2589                  0.0000                               0.1138                      0.6842                   0.0000                                0.1323
+    NEE                     0.1874                  0.0000                               0.9856                      0.5040                   0.0000                                0.0163
+    LHX                     0.9099                  0.0000                               0.2982                      0.2770                   0.0000                                0.3283
+   ASTS                     0.8166                  0.0000                               0.7809                      0.5608                   0.0000                                0.9452
+     KO                     0.0459                  0.0000                               0.2670                      0.9428                   0.0000                                0.2244
+    PEP                     0.6098                  0.0000                               0.2274                      0.1862                   0.0000                                0.0841
+   NFLX                     0.7817                  0.0000                               0.0930                      0.9660                   0.0000                                0.7999
+   AMZN                     0.6201                  0.0000                               0.4478                      0.1529                   0.0000                                0.5150
+BTC-USD                     0.8588                  0.0000                               0.3229                      0.9773                   0.0000                                0.2781
+BNB-USD                     0.4333                  0.0000                               0.5833                      0.8290                   0.0000                                0.5874
+
+[вікно W=60]: ln P стаціонарний (p<0.05) у 3 із 22 (у решти одиничний корінь -> d=1) | ξ стаціонарна у 22 із 22 (d=0) | автокореляція (LB p<0.05) у 2 із 22
+
+[уся вибірка]: ln P стаціонарний (p<0.05) у 0 із 22 (у решти одиничний корінь -> d=1) | ξ стаціонарна у 22 із 22 (d=0) | автокореляція (LB p<0.05) у 3 із 22
+
+<Figure size 1400x400 with 2 Axes>
+
+=== CELL 19 (code) ===
+# ============================ 4.2. WALK-FORWARD ПРОГНОЗИ ============================
+from statsmodels.tools.sm_exceptions import ConvergenceWarning
+warnings.simplefilter("ignore", ConvergenceWarning)
+MODELS = ["AR(3)", "ARMA(2,1)", "ARIMA(1,1,1)"]
+CLIP = 0.30
+
+def ar_fit(x, p=3):
+    y = x[p:]; X = np.column_stack([np.ones(len(y))] + [x[p - j:len(x) - j] for j in range(1, p + 1)])
+    return np.linalg.lstsq(X, y, rcond=None)[0]                         # [c, φ1..φp]
+
+def ar_forecast(x, beta, H):
+    p = len(beta) - 1; buf, out = list(x[-p:]), []
+    for _ in range(H):
+        nxt = beta[0] + sum(beta[j] * buf[-j] for j in range(1, p + 1)); out.append(nxt); buf.append(nxt)
+    return np.array(out)
+
+def walk_forward(name):
+    # повертає {k: прогноз (NP_MAIN, 22)} для k = W..K-1 та кількість збоїв підгонки
+    fc, state, fails = {}, [None] * N_ASSETS, 0
+    for k in range(W, K):
+        refit = (k - W) % REFIT_EVERY == 0
+        out = np.empty((NP_MAIN, N_ASSETS))
+        for i in range(N_ASSETS):
+            x = XI[:k, i]                                               # ξ(0..k-1): остання відома дохідність — P(k)/P(k-1)-1
+            try:
+                if name == "AR(3)":
+                    if refit or state[i] is None: state[i] = ar_fit(x)
+                    out[:, i] = ar_forecast(x, state[i], NP_MAIN)
+                else:
+                    order, series = ((2, 0, 1), x) if name == "ARMA(2,1)" else ((1, 1, 1), LOG_P[:k + 1, i])
+                    if refit or state[i] is None:
+                        state[i] = ARIMA(series, order=order).fit(method_kwargs={"maxiter": 50}); res_k = state[i]
+                    else:
+                        res_k = state[i].apply(series, refit=False)      # ті самі параметри, свіжа історія
+                    fcst = np.asarray(res_k.forecast(NP_MAIN))
+                    out[:, i] = fcst if name == "ARMA(2,1)" else np.exp(np.diff(np.concatenate([[series[-1]], fcst]))) - 1
+            except Exception:
+                out[:, i] = x[-20:].mean(); fails += 1
+        fc[k] = np.clip(np.nan_to_num(out, nan=0.0, posinf=CLIP, neginf=-CLIP), -CLIP, CLIP)
+    return fc, fails
+
+FORECASTS = {}
+for name in MODELS:
+    t0 = time.perf_counter(); FORECASTS[name], nf = walk_forward(name)
+    print(f"{name:13s}: прогнози за {time.perf_counter() - t0:5.1f} с | збоїв підгонки: {nf}")
+--- OUTPUT ---
+AR(3)        : прогнози за   0.5 с | збоїв підгонки: 0
+ARMA(2,1)    : прогнози за 127.0 с | збоїв підгонки: 0
+ARIMA(1,1,1) : прогнози за  64.9 с | збоїв підгонки: 0
+
+
+=== CELL 20 (code) ===
+# ============================ 4.3. МЕТРИКИ ПРОГНОЗУ ТА MPC ІЗ КЛАСИЧНИМИ ПРОГНОЗАМИ ============================
+y_true = XI[W:K]
+rows = []
+for name in MODELS:
+    y_pred = np.vstack([FORECASTS[name][k][0] for k in range(W, K)])                # прогноз «на 1 крок» ξ̂(k)
+    rmse = np.sqrt(np.mean((y_true - y_pred) ** 2))
+    r2   = 1 - np.sum((y_true - y_pred) ** 2) / np.sum((y_true - y_true.mean(axis=0)) ** 2)
+    da   = np.mean((y_true > 0) == (y_pred > 0))
+    t0 = time.perf_counter()
+    RESULTS[f"MPC + {name}"] = run_mpc(lambda k, H, f=FORECASTS[name]: f[k][:H], NP_MAIN, RQ, W, K, "qp")
+    print(f"MPC + {name:13s}: {time.perf_counter() - t0:.0f} с")
+    rows.append({"Модель": name, "RMSE, %": rmse * 100, "R²": r2, "DA, %": da * 100, **metrics(RESULTS[f"MPC + {name}"], name)})
+
+cmp_df = pd.DataFrame(rows).drop(columns=["Стратегія"])
+for label, key in [("Ідеальний прогноз (MPC)", KEY_IDEAL), ("Buy & Hold", "Buy & Hold")]:
+    m = metrics(RESULTS[key], label); m["Модель"] = m.pop("Стратегія")
+    cmp_df = pd.concat([cmp_df, pd.DataFrame([m])], ignore_index=True)
+cmp_df.loc[cmp_df["Модель"] == "Ідеальний прогноз (MPC)", ["RMSE, %", "R²", "DA, %"]] = [0.0, 1.0, 100.0]
+save_table(cmp_df, "E_classic_models_comparison.csv")
+print(f"Для порівняння: частка днів із ξ>0 у тесті = {np.mean(y_true > 0) * 100:.1f} % (DA «завжди зростати»)")
+cmp_df
+--- OUTPUT ---
+MPC + AR(3)        : 34 с
+MPC + ARMA(2,1)    : 40 с
+MPC + ARIMA(1,1,1) : 38 с
+Для порівняння: частка днів із ξ>0 у тесті = 50.5 % (DA «завжди зростати»)
+
+                    Модель   RMSE, %        R²       DA, %        y(T), $  \
+0                    AR(3)  3.977158 -0.026684   50.534759   97424.266677   
+1                ARMA(2,1)  3.965265 -0.020553   50.546913   99330.272139   
+2             ARIMA(1,1,1)  3.948213 -0.011795   50.498298  137160.517078   
+3  Ідеальний прогноз (MPC)  0.000000  1.000000  100.000000  112128.524496   
+4               Buy & Hold       NaN       NaN         NaN  138322.781145   
+
+   Дохідність, %  Шарп (річн.)  Макс. просідання, %  Оборот/день, %  \
+0      -2.575733     -1.181635            -9.682135        0.299091   
+1      -0.669728     -1.007665            -8.650531        0.237482   
+2      37.160517      0.728904           -30.985911        1.994047   
+3      12.128524      3.585834            -0.143293        0.711149   
+4      38.322781      0.640350           -42.699276             NaN   
+
+   Комісії, $  Збоїв QP  
+0   57.038153         0  
+1   45.598901         0  
+2  506.237751         0  
+3  141.909432         0  
+4   49.975012         0  
+
+=== CELL 21 (code) ===
+# Діагностика поведінки класичних моделей (точний баланс: Внесок активів + Інфляція кешу - Комісії == Y(T) - Y0)
+diag_rows = []
+for m_name in MODELS:
+    r_m = RESULTS[f"MPC + {m_name}"]
+    X_m, Y_m = r_m["X"], r_m["Y"]
+    cash_share = np.mean(X_m[:, -1] / Y_m) * 100.0
+    mean_xi_hat = np.mean([FORECASTS[m_name][k][0] for k in range(W, K)]) * 100.0
+    net_pos = X_m[:-1, :N_ASSETS] + r_m["P"] - r_m["Q"]          # позиція ПІСЛЯ угод на кроці k
+    pnl_assets = float(np.sum(net_pos * XI[W:K]))
+    cash_after_trades = X_m[:-1, -1] - (1 + ALPHA) * r_m["P"].sum(1) + (1 - BETA) * r_m["Q"].sum(1)
+    pnl_cash_inf = float(np.sum(-R_STEP * cash_after_trades))
+    fees_tot = float(np.sum(r_m["fees"]))
+    diag_rows.append({
+        "Модель": m_name,
+        "Середній прогноз ξ̂ (%/день)": round(mean_xi_hat, 4),
+        "Середня частка кешу (%)": round(cash_share, 1),
+        "Внесок активів ($)": round(pnl_assets, 0),
+        "Втрати кешу на інфляції ($)": round(pnl_cash_inf, 0),
+        "Комісії ($)": round(fees_tot, 0),
+        "Баланс ΔY ($)": round(pnl_assets + pnl_cash_inf - fees_tot, 0),
+    })
+
+print(pd.DataFrame(diag_rows).to_string(index=False))
+--- OUTPUT ---
+      Модель  Середній прогноз ξ̂ (%/день)  Середня частка кешу (%)  Внесок активів ($)  Втрати кешу на інфляції ($)  Комісії ($)  Баланс ΔY ($)
+       AR(3)                        0.2687                     88.0              3990.0                      -6508.0         57.0        -2576.0
+   ARMA(2,1)                        0.2688                     88.2              5953.0                      -6577.0         46.0         -670.0
+ARIMA(1,1,1)                        0.0029                      7.2             38309.0                       -643.0        506.0        37161.0
+
+
+=== CELL 22 (code) ===
+# ============================ 4.4. ГРАФІК: ІДЕАЛ vs КЛАСИКА vs BUY & HOLD ============================
+fig, ax = plt.subplots(figsize=(13, 6))
+ax.plot(DATES, RESULTS[KEY_IDEAL]["Y"], "g--", lw=2, label=f"Ідеальний MPC ({RESULTS[KEY_IDEAL]['Y'][-1]:,.0f} $)")
+ax.plot(DATES, RESULTS["Buy & Hold"]["Y"], "k:", lw=2, label=f"Buy & Hold ({RESULTS['Buy & Hold']['Y'][-1]:,.0f} $)")
+ax.axhline(y_cash, color="r", ls="-.", lw=1, label=f"Лише кеш з інфляцією ({y_cash:,.0f} $)")
+for name, col in zip(MODELS, ["royalblue", "darkorange", "purple"]):
+    ax.plot(DATES, RESULTS[f"MPC + {name}"]["Y"], color=col, lw=1.6, label=f"MPC + {name} ({RESULTS[f'MPC + {name}']['Y'][-1]:,.0f} $)")
+ax.set_title("Пункт 4. Капітал портфеля: класичні моделі прогнозу vs еталони"); ax.set_ylabel("USD"); ax.legend(); ax.tick_params(axis="x", rotation=30)
+save_fig("E_classic_models_capital.png")
+--- OUTPUT ---
+<Figure size 1300x600 with 1 Axes>
+
+=== CELL 23 (markdown) ===
+## 5 (⋆). Прогнозування на основі ШІ
+
+Чотири моделі, що навчаються **одним набором ваг на всі 22 активи** (так прикладів ≈ 9 000 замість ≈ 400 на актив):
+
+| Модель | Ідея |
+|---|---|
+| **GRU** (основна) | рекурентна мережа; вхід — останні 20 дохідностей активу + «ринковий фактор» (середня дохідність усіх 22 активів), вихід — одразу 20 кроків; ансамбль із кількох seed |
+| **Ridge** | лінійна контрольна модель на тих самих ознаках: якщо GRU не краща за Ridge, нелінійність нічого не дає |
+| **HistGradientBoosting** | градієнтний бустинг на гістограмах (дерева на ознаках: 20 лагів, ковзні середні/волатильність, лаги ринкового фактора); одна модель на всі кроки горизонту, номер кроку $h$ — ознака |
+| **Ансамбль** | середнє GRU, Ridge та HistGradientBoosting |
+
+**Без витоку майбутнього (walk-forward).** На кроці $k$ відомі лише $P(0..k)$, тобто дохідності $\xi(0..k-1)$. Навчальні приклади: вікно з 20 дохідностей → наступні 20, причому **всі** цільові значення лежать до $k$. Масштаб (σ кожного активу) обчислюється лише за даними до $k$; дохідності нормуються на σ активу й обрізаються на ±5σ. Ваги оновлюються раз на `REFIT_EVERY` днів, а сам прогноз перераховується **щодня** за свіжим вікном. Рання зупинка GRU — за валідацією на останніх 20 % навчального вікна (між навчанням і валідацією зазор у $N_p$ кроків, щоб цільові вікна не перетиналися).
+
+=== CELL 24 (code) ===
+# ============================ 5.1. МОДЕЛІ ШІ: ОЗНАКИ, GRU, RIDGE, HISTGRADIENTBOOSTING ============================
+import copy, os
+import torch
+import torch.nn as nn
+from numpy.lib.stride_tricks import sliding_window_view as swv
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import RidgeCV
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+
+AI_MODELS = ["GRU", "Ridge", "HistGradientBoosting", "Ансамбль"]
+FORCE_RETRAIN = False          # True -> ігнорувати збережені прогнози ШІ та навчити заново
+L_LAGS = 20                    # довжина вхідного вікна, днів
+N_SEEDS = 3                    # скільки мереж GRU усереднюємо
+GRU_HIDDEN, GRU_LR, GRU_BATCH = 16, 3e-3, 256
+GRU_MAX_EPOCHS, GRU_FIXED_EPOCHS, GRU_PATIENCE = 40, 8, 6
+CLIP = 0.30                    # обмеження прогнозу дохідності, як у п. 4
+HZ = NP_MAIN                   # горизонт прогнозу
+
+def feats(xw, mw):
+    # xw, mw: (n, L) — вікна дохідностей активу та ринкового фактора (від старого до нового), вже нормовані
+    return np.column_stack([xw,                                                   # 20 лагів активу
+                            xw[:, -5:].mean(1), xw[:, -10:].mean(1), xw.mean(1),  # ковзні середні
+                            xw[:, -5:].std(1), xw.std(1),                         # волатильність
+                            mw[:, -5:], mw.std(1)])                               # ринковий фактор: 5 лагів і волатильність
+
+class GRUNet(nn.Module):
+    def __init__(self, n_in=2, hidden=GRU_HIDDEN, horizon=HZ):
+        super().__init__()
+        self.gru = nn.GRU(n_in, hidden, batch_first=True)
+        self.drop = nn.Dropout(0.1)
+        self.head = nn.Linear(hidden, horizon)
+    def forward(self, x):
+        out, _ = self.gru(x)
+        return self.head(self.drop(out[:, -1, :]))
+
+def fit_gru(Xs, Ys, n_time, seed):
+    # Xs (n, L, 2), Ys (n, H); n = n_time·22, порядок «час-мажор» (усі активи одного моменту поспіль)
+    torch.manual_seed(seed); rng = np.random.default_rng(seed)
+    Xt, Yt = torch.tensor(Xs, dtype=torch.float32), torch.tensor(Ys, dtype=torch.float32)
+    t_idx = np.arange(len(Xs)) // N_ASSETS
+    n_val = int(0.2 * n_time)
+    use_val = n_time - n_val - HZ >= 20
+    if use_val:
+        tr = np.where(t_idx < n_time - n_val - HZ)[0]          # зазор HZ між навчанням і валідацією
+        va = np.where(t_idx >= n_time - n_val)[0]
+    else:                                                      # самий початок: даних мало, фіксована кількість епох
+        tr, va = np.arange(len(Xs)), None
+    net = GRUNet(); opt = torch.optim.AdamW(net.parameters(), lr=GRU_LR, weight_decay=1e-3); loss_fn = nn.MSELoss()
+    best, best_state, bad = np.inf, None, 0
+    for ep in range(GRU_MAX_EPOCHS if use_val else GRU_FIXED_EPOCHS):
+        net.train(); perm = rng.permutation(tr)
+        for b in range(0, len(perm), GRU_BATCH):
+            idx = torch.as_tensor(perm[b:b + GRU_BATCH])
+            opt.zero_grad(); loss_fn(net(Xt[idx]), Yt[idx]).backward()
+            nn.utils.clip_grad_norm_(net.parameters(), 1.0); opt.step()
+        if use_val:
+            net.eval()
+            with torch.no_grad():
+                v = loss_fn(net(Xt[va]), Yt[va]).item()
+            if v < best - 1e-5: best, best_state, bad = v, copy.deepcopy(net.state_dict()), 0
+            else:
+                bad += 1
+                if bad >= GRU_PATIENCE: break
+    if best_state is not None: net.load_state_dict(best_state)
+    return net.eval()
+
+def predict_gru(nets, xw, mw):
+    x = torch.tensor(np.stack([xw, mw], axis=-1), dtype=torch.float32)
+    with torch.no_grad():
+        return np.mean([n(x).numpy() for n in nets], axis=0)                     # (22, H)
+
+def train_all(k):
+    # навчання всіх моделей суворо на даних ξ(0..k-1)
+    sig = XI[:k].std(axis=0, ddof=1)
+    Z = np.clip(XI[:k] / sig, -5, 5); M = Z.mean(axis=1)                         # нормовані дохідності та ринковий фактор
+    nT = k - HZ - L_LAGS + 1                                                     # моменти t = L..k-H: вікно [t-L, t) -> цілі [t, t+H) <= k
+    Xw = swv(Z, L_LAGS, axis=0)[:nT]                                             # (nT, 22, L)
+    Mw = np.repeat(swv(M, L_LAGS, axis=0)[:nT][:, None, :], N_ASSETS, axis=1)    # (nT, 22, L)
+    Yt = swv(Z, HZ, axis=0)[L_LAGS:k - HZ + 1]                                   # (nT, 22, H)
+    assert Xw.shape[0] == Yt.shape[0] == nT
+    Xf, Mf, Yf = Xw.reshape(-1, L_LAGS), Mw.reshape(-1, L_LAGS), Yt.reshape(-1, HZ)
+    F = feats(Xf, Mf)
+    ridge = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(0, 4, 9))).fit(F, Yf)
+    gbm = HistGradientBoostingRegressor(
+        max_iter=150, learning_rate=0.05, max_leaf_nodes=8, min_samples_leaf=100,
+        l2_regularization=10.0, random_state=SEED
+    ).fit(np.hstack([np.repeat(F, HZ, axis=0), np.tile(np.arange(1, HZ + 1), len(F))[:, None]]), Yf.reshape(-1))
+    Xg = np.stack([Xf, Mf], axis=-1)
+    nets = [fit_gru(Xg, Yf, nT, SEED + 1000 * s + k) for s in range(N_SEEDS)]
+    return dict(sig=sig, ridge=ridge, gbm=gbm, nets=nets, n=len(F))
+
+def predict_all(state, k):
+    # прогноз ξ̂(k..k+H-1) за останніми L відомими дохідностями; повертає {модель: (H, 22)}
+    z = np.clip(XI[k - L_LAGS:k] / state["sig"], -5, 5)
+    xw, mw = z.T, np.tile(z.mean(axis=1), (N_ASSETS, 1))
+    F, sc = feats(xw, mw), state["sig"][:, None]
+    Fl = np.hstack([np.repeat(F, HZ, axis=0), np.tile(np.arange(1, HZ + 1), N_ASSETS)[:, None]])
+    out = {"GRU": predict_gru(state["nets"], xw, mw) * sc,
+           "Ridge": state["ridge"].predict(F) * sc,
+           "HistGradientBoosting": state["gbm"].predict(Fl).reshape(N_ASSETS, HZ) * sc}
+    return {m: v.T for m, v in out.items()}
+
+def walk_forward_ai():
+    fc, state = {m: {} for m in AI_MODELS}, None
+    for k in range(W, K):
+        if (k - W) % REFIT_EVERY == 0:
+            t0 = time.perf_counter(); state = train_all(k)
+            print(f"k = {k:3d}: донавчання за {time.perf_counter() - t0:5.1f} с, прикладів {state['n']}")
+        p = predict_all(state, k)
+        for m in ("GRU", "Ridge", "HistGradientBoosting"):
+            fc[m][k] = np.clip(np.nan_to_num(p[m]), -CLIP, CLIP)
+        fc["Ансамбль"][k] = np.clip(np.nan_to_num(np.mean([p[m] for m in ("GRU", "Ridge", "HistGradientBoosting")], axis=0)), -CLIP, CLIP)
+    return fc
+
+print("Моделі ШІ (GRU, Ridge, HistGradientBoosting, Ансамбль) визначено.")
+--- OUTPUT ---
+Моделі ШІ (GRU, Ridge, HistGradientBoosting, Ансамбль) визначено.
+
+
+=== CELL 25 (code) ===
+# ============================ 5.2. WALK-FORWARD ПРОГНОЗИ ШІ (із кешем) ============================
+AI_CACHE = RES_DIR / f"F_ai_W{W}_K{K}_H{HZ}_s{N_SEEDS}.npz"       # ключі m0..m3 — за порядком AI_MODELS
+if AI_CACHE.exists() and not FORCE_RETRAIN:
+    z = np.load(AI_CACHE)
+    FORECASTS_AI = {m: {k: z[f"m{j}"][k - W] for k in range(W, K)} for j, m in enumerate(AI_MODELS)}
+    print(f"[OK] прогнози ШІ прочитано з {AI_CACHE.name} (видаліть файл або задайте FORCE_RETRAIN=True для перерахунку)")
+else:
+    t_all = time.perf_counter()
+    FORECASTS_AI = walk_forward_ai()
+    np.savez_compressed(AI_CACHE, **{f"m{j}": np.stack([FORECASTS_AI[m][k] for k in range(W, K)]) for j, m in enumerate(AI_MODELS)})
+    print(f"Готово за {time.perf_counter() - t_all:.0f} с, збережено в {AI_CACHE.name}")
+--- OUTPUT ---
+[OK] прогнози ШІ прочитано з F_ai_W60_K434_H20_s3.npz (видаліть файл або задайте FORCE_RETRAIN=True для перерахунку)
+
+
+=== CELL 26 (code) ===
+# ============================ 5.3. МЕТРИКИ ПРОГНОЗУ ТА MPC НА ПРОГНОЗАХ ШІ ============================
+y_true = XI[W:K]
+rows = []
+for name in AI_MODELS:
+    f = FORECASTS_AI[name]
+    y_pred = np.vstack([f[k][0] for k in range(W, K)])                          # прогноз «на 1 крок» ξ̂(k)
+    rmse = np.sqrt(np.mean((y_true - y_pred) ** 2))
+    r2   = 1 - np.sum((y_true - y_pred) ** 2) / np.sum((y_true - y_true.mean(axis=0)) ** 2)
+    da   = np.mean((y_true > 0) == (y_pred > 0))
+    t0 = time.perf_counter()
+    RESULTS[f"MPC + {name}"] = run_mpc(lambda k, H, f=f: f[k][:H], NP_MAIN, RQ, W, K, "qp")
+    print(f"MPC + {name:9s}: {time.perf_counter() - t0:.0f} с")
+    rows.append({"Модель": name, "RMSE, %": rmse * 100, "R²": r2, "DA, %": da * 100, **metrics(RESULTS[f"MPC + {name}"], name)})
+ai_df = pd.DataFrame(rows).drop(columns=["Стратегія"])
+save_table(ai_df, "F_ai_models_comparison.csv")
+ai_df
+
+# Діагностика поведінки моделей ШІ (частка кешу та декомпозиція прибутку)
+diag_ai_rows = []
+for m_name in AI_MODELS:
+    r_m = RESULTS[f"MPC + {m_name}"]
+    X_m, Y_m = r_m["X"], r_m["Y"]
+    cash_share = np.mean(X_m[:, -1] / Y_m) * 100.0
+    mean_xi_hat = np.mean([FORECASTS_AI[m_name][k][0] for k in range(W, K)]) * 100.0
+    net_pos = X_m[:-1, :N_ASSETS] + r_m["P"] - r_m["Q"]
+    pnl_assets = float(np.sum(net_pos * XI[W:K]))
+    cash_after_trades = X_m[:-1, -1] - (1 + ALPHA) * r_m["P"].sum(1) + (1 - BETA) * r_m["Q"].sum(1)
+    pnl_cash_inf = float(np.sum(-R_STEP * cash_after_trades))
+    fees_tot = float(np.sum(r_m["fees"]))
+    diag_ai_rows.append({
+        "Модель": m_name,
+        "Середній прогноз ξ̂ (%/день)": round(mean_xi_hat, 4),
+        "Середня частка кешу (%)": round(cash_share, 1),
+        "Внесок активів ($)": round(pnl_assets, 0),
+        "Втрати кешу на інфляції ($)": round(pnl_cash_inf, 0),
+        "Комісії ($)": round(fees_tot, 0),
+        "Баланс ΔY ($)": round(pnl_assets + pnl_cash_inf - fees_tot, 0),
+    })
+
+print(pd.DataFrame(diag_ai_rows).to_string(index=False))
+# Зведена таблиця систематичного зміщення прогнозів (усі 7 моделей) відносно реального середнього в тесті
+real_mean_pct = float(np.mean(XI[W:K])) * 100.0
+bias_rows = []
+for m_name in MODELS:
+    pred_m = np.mean([FORECASTS[m_name][k][0] for k in range(W, K)]) * 100.0
+    bias_rows.append({"Модель": m_name, "Середній прогноз ξ̂, %/д": pred_m, "Зміщення (ξ̂ − ξ), %/д": pred_m - real_mean_pct})
+for m_name in AI_MODELS:
+    pred_m = np.mean([FORECASTS_AI[m_name][k][0] for k in range(W, K)]) * 100.0
+    bias_rows.append({"Модель": m_name, "Середній прогноз ξ̂, %/д": pred_m, "Зміщення (ξ̂ − ξ), %/д": pred_m - real_mean_pct})
+
+print(f"\nРеальна середня дохідність у тесті (k = {W}..{K - 1}): {real_mean_pct:.4f} %/день")
+print(pd.DataFrame(bias_rows).to_string(index=False, float_format=lambda v: f"{v:+.4f}"))
+--- OUTPUT ---
+MPC + GRU      : 28 с
+MPC + Ridge    : 31 с
+MPC + HistGradientBoosting: 47 с
+MPC + Ансамбль : 29 с
+              Модель  Середній прогноз ξ̂ (%/день)  Середня частка кешу (%)  Внесок активів ($)  Втрати кешу на інфляції ($)  Комісії ($)  Баланс ΔY ($)
+                 GRU                        0.3405                     89.6              2643.0                      -6607.0         48.0        -4012.0
+               Ridge                        0.4244                     85.8              2015.0                      -6309.0         70.0        -4364.0
+HistGradientBoosting                        0.3307                     86.9              -165.0                      -6368.0        133.0        -6665.0
+            Ансамбль                        0.3652                     88.2               181.0                      -6447.0         63.0        -6330.0
+
+
+=== CELL 27 (code) ===
+# ============================ 5.4. ЗВЕДЕНА ТАБЛИЦЯ ТА ГРАФІК: 4 РЕЖИМИ ============================
+if "THR" not in globals() and (RES_DIR / "D_thresholds.csv").exists():
+    THR = pd.read_csv(RES_DIR / "D_thresholds.csv")
+base_cmp = cmp_df if "cmp_df" in globals() else pd.read_csv(RES_DIR / "E_classic_models_comparison.csv")
+
+GROUPS = {"Ідеальний прогноз (MPC)": "1. Ідеальний", "AR(3)": "2. Класика", "ARMA(2,1)": "2. Класика", "ARIMA(1,1,1)": "2. Класика",
+          "GRU": "3. ШІ", "Ridge": "3. ШІ", "HistGradientBoosting": "3. ШІ", "Ансамбль": "3. ШІ", "Buy & Hold": "4. Buy & Hold"}
+final_df = pd.concat([base_cmp, ai_df], ignore_index=True)
+final_df.insert(0, "Режим", final_df["Модель"].map(GROUPS))
+final_df["_o"] = final_df["Модель"].map({m: i for i, m in enumerate(GROUPS)})
+final_df = final_df.sort_values("_o").drop(columns="_o").reset_index(drop=True)
+cols = ["Режим", "Модель", "RMSE, %", "R²", "DA, %", "y(T), $", "Дохідність, %", "Шарп (річн.)", "Макс. просідання, %", "Оборот/день, %"]
+save_table(final_df[cols], "F_final_comparison.csv")
+print(final_df[cols].to_string(index=False, float_format=lambda v: f"{v:,.3f}"))
+
+# --- висновок: чи вдалося ШІ покращити результат порівняно з класикою ---
+cl, ai = final_df[final_df["Режим"] == "2. Класика"], final_df[final_df["Режим"] == "3. ШІ"]
+print(f"\nНайкращий за DA:    класика {cl['DA, %'].max():.2f} % ({cl.loc[cl['DA, %'].idxmax(), 'Модель']}) | ШІ {ai['DA, %'].max():.2f} % ({ai.loc[ai['DA, %'].idxmax(), 'Модель']})")
+print(f"Найкращий за R²:    класика {cl['R²'].max():.4f} | ШІ {ai['R²'].max():.4f}  (R² < 0 — гірше, ніж «прогноз = середнє»)")
+print(f"Найкращий за Шарпом: класика {cl['Шарп (річн.)'].max():.2f} | ШІ {ai['Шарп (річн.)'].max():.2f}")
+print(f"Найкращий за y(T):  класика {cl['y(T), $'].max():,.0f} $ | ШІ {ai['y(T), $'].max():,.0f} $ | Buy & Hold {RESULTS['Buy & Hold']['Y'][-1]:,.0f} $")
+print(f"Орієнтир: частка днів із ξ>0 у тесті = {np.mean(XI[W:K] > 0) * 100:.1f} % (DA «завжди зростає»)", end="")
+if "THR" in globals() and len(THR):
+    print(f" | поріг із п. 3 для збереження ≥ 50 % ефекту: DA ≳ {THR.DA_star.iloc[0] * 100:.0f} %")
+else:
+    print()
+
+fig, ax = plt.subplots(1, 2, figsize=(17, 6), gridspec_kw={"width_ratios": [2.2, 1]})
+a = ax[0]
+a.plot(DATES, RESULTS[KEY_IDEAL]["Y"], "g--", lw=2, label=f"Ідеальний MPC ({RESULTS[KEY_IDEAL]['Y'][-1]:,.0f} $)")
+a.plot(DATES, RESULTS["Buy & Hold"]["Y"], "k:", lw=2, label=f"Buy & Hold ({RESULTS['Buy & Hold']['Y'][-1]:,.0f} $)")
+for name, col in zip(MODELS, ["#9ecae1", "#6baed6", "#3182bd"]):
+    a.plot(DATES, RESULTS[f"MPC + {name}"]["Y"], color=col, lw=1.2, label=f"класика: {name} ({RESULTS[f'MPC + {name}']['Y'][-1]:,.0f} $)")
+for name, col, lw in zip(AI_MODELS, ["#fdae6b", "#fd8d3c", "#e6550d", "crimson"], [1.2, 1.2, 1.2, 2.2]):
+    a.plot(DATES, RESULTS[f"MPC + {name}"]["Y"], color=col, lw=lw, label=f"ШІ: {name} ({RESULTS[f'MPC + {name}']['Y'][-1]:,.0f} $)")
+a.axhline(y_cash, color="r", ls="-.", lw=1, label=f"лише кеш ({y_cash:,.0f} $)")
+a.set_title("Пункт 5. Капітал: ідеальний прогноз vs класика vs ШІ vs Buy & Hold"); a.set_ylabel("USD"); a.legend(fontsize=7, loc="upper left"); a.tick_params(axis="x", rotation=30)
+b = ax[1]; dd = final_df.dropna(subset=["DA, %"]); dd = dd[dd["Модель"] != "Ідеальний прогноз (MPC)"]
+b.barh(dd["Модель"], dd["DA, %"], color=["#6baed6" if g == "2. Класика" else "#e6550d" for g in dd["Режим"]])
+b.axvline(50, color="k", ls=":", label="50 % (монетка)")
+if "THR" in globals() and len(THR): b.axvline(THR.DA_star.iloc[0] * 100, color="r", ls="--", label="поріг п. 3 (E = 0.5)")
+b.set_xlim(35, 80); b.set_title("Directional Accuracy, %"); b.legend(fontsize=8); b.invert_yaxis()
+save_fig("F_final_comparison.png")
+--- OUTPUT ---
+        Режим                  Модель  RMSE, %     R²   DA, %     y(T), $  Дохідність, %  Шарп (річн.)  Макс. просідання, %  Оборот/день, %
+ 1. Ідеальний Ідеальний прогноз (MPC)    0.000  1.000 100.000 112,128.524         12.129         3.586               -0.143           0.711
+   2. Класика                   AR(3)    3.977 -0.027  50.535  97,424.267         -2.576        -1.182               -9.682           0.299
+   2. Класика               ARMA(2,1)    3.965 -0.021  50.547  99,330.272         -0.670        -1.008               -8.651           0.237
+   2. Класика            ARIMA(1,1,1)    3.948 -0.012  50.498 137,160.517         37.161         0.729              -30.986           1.994
+        3. ШІ                     GRU    3.944 -0.010  50.425  95,987.553         -4.012        -1.470              -10.760           0.253
+        3. ШІ                   Ridge    3.964 -0.020  50.754  95,636.141         -4.364        -1.670              -10.369           0.369
+        3. ШІ    HistGradientBoosting    3.943 -0.009  50.802  93,334.649         -6.665        -1.613              -12.309           0.704
+        3. ШІ                Ансамбль    3.944 -0.010  50.352  93,670.473         -6.330        -1.729              -12.300           0.336
+4. Buy & Hold              Buy & Hold      NaN    NaN     NaN 138,322.781         38.323         0.640              -42.699             NaN
+
+Найкращий за DA:    класика 50.55 % (ARMA(2,1)) | ШІ 50.80 % (HistGradientBoosting)
+Найкращий за R²:    класика -0.0118 | ШІ -0.0090  (R² < 0 — гірше, ніж «прогноз = середнє»)
+Найкращий за Шарпом: класика 0.73 | ШІ -1.47
+Найкращий за y(T):  класика 137,161 $ | ШІ 95,988 $ | Buy & Hold 138,323 $
+Орієнтир: частка днів із ξ>0 у тесті = 50.5 % (DA «завжди зростає») | поріг із п. 3 для збереження ≥ 50 % ефекту: DA ≳ 74 %
+
+<Figure size 1700x600 with 2 Axes>
+
+=== CELL 28 (markdown) ===
+## 6 (⋆⋆). Передавальна функція, стійкість і керованість криптоактиву
+
+Об'єкт — дохідності $z(k)$ однієї криптовалюти (за замовчуванням `BTC-USD`), центровані. Тут ідентифікація моделі «за всією вибіркою», а не прогноз, тому витоку майбутнього немає.
+
+**Крок 1. AR($p$):** $A(z^{-1})z(k)=e(k)$, $A(z^{-1})=1+a_1z^{-1}+\dots+a_pz^{-p}$, оцінка МНК (порядок дивимося за BIC).
+
+**Крок 2. Вхід.** Залишок $e(k)$ містить *детерміновану* частину, пояснювану зовнішнім фактором, і непередбачуваний залишок. Беремо $u(k)$ — **ринковий фактор**: середня дохідність 20 некриптових активів портфеля
+(для нього криптоактив — «об'єкт», а ринок — зовнішній вплив, тому $u$ екзогенний). Модель із зовнішнім входом (ARX):
+
+$$A(z^{-1})z(k)=B(z^{-1})u(k)+\varepsilon(k),\qquad B(z^{-1})=b_0+b_1z^{-1}+\dots+b_mz^{-m},$$
+
+і $e(k)=B(z^{-1})u(k)+\varepsilon(k)$: що вища частка дисперсії $e$, пояснена входом, то змістовніший розклад. Залишок $\varepsilon(k)$ перевіряємо на «білизну» (Льюнга–Бокса) та гауссовість (Жарка–Бера).
+Альтернативні входи (перемикач `U_MODE`): `"other_crypto"` — дохідність другої криптовалюти; `"outliers"` — викиди $e(k)$ за $2\sigma$ (ближче до формулювання ТЗ, але вхід залежить від самих залишків).
+
+**Крок 3.** $W(z)=\dfrac{B(z^{-1})}{A(z^{-1})}$. **Крок 4.** Стійкість: $|z_j|<1$ для всіх коренів $z^p+a_1z^{p-1}+\dots+a_p=0$.
+**Крок 5.** Керованість: (а) немає спільних коренів $A$ і $B$ (визначник матриці Сильвестра ≠ 0); (б) канонічна керована форма $x(k+1)=Fx(k)+Gu(k)$, $\operatorname{rank}[G,FG,\dots,F^{p-1}G]=p$.
+Зауваження: у канонічної керованої форми ця умова виконується **за побудовою**, а скорочення полюсів і нулів «б'є» по спостережуваності, тому додатково перевіряємо матрицю спостережуваності й показуємо ефект на штучному прикладі.
+
+=== CELL 29 (code) ===
+# ============================ 6.1. AR(p) ЗА ДОХІДНОСТЯМИ КРИПТОАКТИВУ ============================
+from scipy import signal, stats
+
+CRYPTO = "BTC-USD"        # або "BNB-USD"
+P_AR   = 3                # порядок AR; None -> обрати за BIC (див. таблицю нижче)
+M_B    = 2                # порядок чисельника B(z^-1): коефіцієнти b_0..b_m
+P_MAX  = 10
+U_MODE = "market"         # "market" | "other_crypto" | "outliers"
+
+z_raw = returns[CRYPTO].to_numpy(float)
+z = z_raw - z_raw.mean()                       # центруємо: модель без константи
+n6 = len(z)
+
+def ols(y, X):
+    beta = np.linalg.lstsq(X, y, rcond=None)[0]; r = y - X @ beta
+    s2 = r @ r / (len(y) - X.shape[1])
+    return beta, np.sqrt(np.diag(s2 * np.linalg.inv(X.T @ X))), r
+
+def lagmat(x, p, start):                       # стовпці x(k-1)..x(k-p) для k = start..len(x)-1
+    return np.column_stack([x[start - j:len(x) - j] for j in range(1, p + 1)])
+
+rows = []
+for q in range(1, P_MAX + 1):                  # BIC на спільній вибірці k = P_MAX..n-1
+    y_, X_ = z[P_MAX:], lagmat(z, q, P_MAX)
+    r_ = y_ - X_ @ np.linalg.lstsq(X_, y_, rcond=None)[0]; N_ = len(y_)
+    rows.append({"p": q, "BIC": N_ * np.log(r_ @ r_ / N_) + q * np.log(N_), "AIC": N_ * np.log(r_ @ r_ / N_) + 2 * q})
+ic = pd.DataFrame(rows); p_bic = int(ic.loc[ic["BIC"].idxmin(), "p"])
+p = P_AR or p_bic
+print(f"{CRYPTO}: n = {n6} спостережень. BIC обирає p = {p_bic} (дохідності майже білий шум, тому BIC віддає перевагу мінімальному порядку); "
+      f"використовуємо p = {p}" + (" (як AR(3) у п. 4, щоб аналіз полюсів був змістовним)" if P_AR else ""))
+print(ic.round(1).T.to_string(header=False))
+
+phi, se_phi, e = ols(z[p:], lagmat(z, p, p))   # залишок AR(p): e(k), k = p..n-1
+a_ar = np.r_[1.0, -phi]                        # A(z^-1) = 1 + a1 z^-1 + ... : a_j = -φ_j
+e_full = np.r_[np.zeros(p), e]
+print("\nAR(p): a_j =", np.round(a_ar[1:], 4), "| t-статистики:", np.round(-phi / se_phi, 2), f"| σ_e = {e.std(ddof=1) * 100:.3f} %")
+--- OUTPUT ---
+BTC-USD: n = 434 спостережень. BIC обирає p = 1 (дохідності майже білий шум, тому BIC віддає перевагу мінімальному порядку); використовуємо p = 3 (як AR(3) у п. 4, щоб аналіз полюсів був змістовним)
+p       1.0     2.0     3.0     4.0     5.0     6.0     7.0     8.0     9.0    10.0
+BIC -3048.8 -3042.8 -3040.5 -3034.4 -3031.0 -3025.3 -3020.5 -3014.5 -3009.2 -3003.2
+AIC -3052.9 -3050.9 -3052.6 -3050.6 -3051.2 -3049.6 -3048.9 -3046.9 -3045.7 -3043.7
+
+AR(p): a_j = [-0.0174 -0.0096 -0.104 ] | t-статистики: [-0.35 -0.19 -2.07] | σ_e = 2.709 %
+
+
+=== CELL 30 (code) ===
+# ============================ 6.2. ВХІД u(k), МОДЕЛЬ ARX І ПЕРЕДАВАЛЬНА ФУНКЦІЯ ============================
+def make_input(mode):
+    if mode == "market":
+        u_ = returns.drop(columns=["BTC-USD", "BNB-USD"]).mean(axis=1).to_numpy()          # 20 некриптових активів
+    elif mode == "other_crypto":
+        u_ = returns["BNB-USD" if CRYPTO == "BTC-USD" else "BTC-USD"].to_numpy()
+    elif mode == "outliers":
+        u_ = np.where(np.abs(e_full) > 2 * e.std(), e_full, 0.0)
+    else:
+        raise ValueError(mode)
+    return u_ - u_.mean()
+
+u = make_input(U_MODE)
+print(f"Вхід u(k): режим «{U_MODE}», corr(z, u) = {np.corrcoef(z, u)[0, 1]:.3f}")
+
+k0 = max(p, M_B)                               # z(k) = -Σ a_j z(k-j) + Σ b_i u(k-i) + ε(k)
+X_arx = np.column_stack([-z[k0 - j:n6 - j] for j in range(1, p + 1)] + [u[k0 - i:n6 - i] for i in range(M_B + 1)])
+beta, se, eps = ols(z[k0:], X_arx)
+a_poly, b_poly = np.r_[1.0, beta[:p]], beta[p:]                 # A(z^-1) = [1, a1..ap],  B(z^-1) = [b0..bm]
+names = [f"a{j}" for j in range(1, p + 1)] + [f"b{i}" for i in range(M_B + 1)]
+par = pd.DataFrame({"параметр": names, "оцінка": beta, "ст. похибка": se, "t": beta / se})
+save_table(par, "G_arx_params.csv"); print("\nПараметри ARX:"); print(par.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+
+def ljung_box(r, lags=10, dof=0):
+    r = r - r.mean(); N_ = len(r); l = np.arange(1, lags + 1)
+    ac = np.array([r[:-i] @ r[i:] for i in l]) / (r @ r)
+    Q = N_ * (N_ + 2) * np.sum(ac ** 2 / (N_ - l)); return Q, stats.chi2.sf(Q, lags - dof)
+
+e_cmp = e[k0 - p:]                              # залишок AR на тій самій вибірці, що й ARX
+rows = []
+for label, r_, dof in [("e(k): залишок AR(p)", e_cmp, p), ("ε(k): залишок ARX", eps, p)]:
+    rows.append({"залишок": label, "σ, %": r_.std(ddof=1) * 100, "Льюнга–Бокса p (10 лагів)": ljung_box(r_, 10, dof)[1],
+                 "асиметрія": stats.skew(r_), "ексцес": stats.kurtosis(r_), "Жарка–Бера p": stats.jarque_bera(r_)[1]})
+dg = pd.DataFrame(rows); save_table(dg, "G_residual_diagnostics.csv"); print("\nДіагностика залишків:"); print(dg.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
+print(f"Частка дисперсії e(k), пояснена входом: {1 - eps.var(ddof=1) / e_cmp.var(ddof=1):.1%}")
+print("Жарка–Бера p < 0.05 -> залишок негауссівський (важкі хвости, що типово для криптовалют); "
+      "«білизна» (Льюнга–Бокса p > 0.05) при цьому виконується." if dg["Жарка–Бера p"].iloc[1] < 0.05 else "Залишок узгоджується з гауссівським.")
+
+fmt = lambda c, v: " + ".join(f"({x:.4f}) z^-{i}" if i else f"({x:.4f})" for i, x in enumerate(c))
+print("\nW(z) = B(z^-1) / A(z^-1) =")
+print("   ", fmt(b_poly, "b")); print("   ", "-" * 60); print("   ", fmt(a_poly, "a"))
+print(f"Статичний коефіцієнт підсилення W(1) = B(1)/A(1) = {b_poly.sum() / a_poly.sum():.4f}")
+--- OUTPUT ---
+Вхід u(k): режим «market», corr(z, u) = 0.455
+
+Параметри ARX:
+параметр  оцінка  ст. похибка       t
+      a1 -0.0859       0.0496 -1.7339
+      a2 -0.0055       0.0503 -0.1092
+      a3 -0.0609       0.0448 -1.3577
+      b0  0.6334       0.0614 10.3149
+      b1 -0.2091       0.0686 -3.0487
+      b2 -0.0311       0.0695 -0.4476
+
+Діагностика залишків:
+            залишок  σ, %  Льюнга–Бокса p (10 лагів)  асиметрія  ексцес  Жарка–Бера p
+e(k): залишок AR(p) 2.709                     0.7495    -0.1914   4.167     5.349e-69
+  ε(k): залишок ARX 2.392                     0.8488    -0.3119   3.552     1.882e-51
+Частка дисперсії e(k), пояснена входом: 22.0%
+Жарка–Бера p < 0.05 -> залишок негауссівський (важкі хвости, що типово для криптовалют); «білизна» (Льюнга–Бокса p > 0.05) при цьому виконується.
+
+W(z) = B(z^-1) / A(z^-1) =
+    (0.6334) + (-0.2091) z^-1 + (-0.0311) z^-2
+    ------------------------------------------------------------
+    (1.0000) + (-0.0859) z^-1 + (-0.0055) z^-2 + (-0.0609) z^-3
+Статичний коефіцієнт підсилення W(1) = B(1)/A(1) = 0.4639
+
+
+=== CELL 31 (code) ===
+# ============================ 6.3. СТІЙКІСТЬ: ПОЛЮСИ ТА НУЛІ ============================
+poles = np.roots(a_poly)                                    # корені z^p + a1 z^(p-1) + ... + ap
+zeros = np.roots(b_poly) if len(b_poly) > 1 else np.array([])   # корені b0 z^m + ... + bm (ще p-m нулів у z = 0)
+pz = pd.DataFrame([{"тип": "полюс", "значення": c, "|z|": abs(c), "запас 1-|z|": 1 - abs(c)} for c in poles] +
+                  [{"тип": "нуль", "значення": c, "|z|": abs(c), "запас 1-|z|": 1 - abs(c)} for c in zeros])
+save_table(pz.assign(значення=pz["значення"].astype(str)), "G_poles_zeros.csv")
+print(pz.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
+print(f"\nmax|полюс| = {np.abs(poles).max():.4f} ->", "система АСИМПТОТИЧНО СТІЙКА (усі |z_j| < 1)" if np.abs(poles).max() < 1 else "система НЕ стійка")
+print(f"Нулів у z = 0: {p - M_B} (через p > m); нулі поза колом (немінімально-фазова): {int((np.abs(zeros) > 1).sum())}")
+
+# контраст: AR(p) за логарифмом ЦІНИ (рівні) -> полюс біля межі стійкості (майже випадкове блукання)
+lp = np.log(prices[CRYPTO].to_numpy(float)); lp = lp - lp.mean()
+phi_lvl = np.linalg.lstsq(lagmat(lp, p, p), lp[p:], rcond=None)[0]
+poles_lvl = np.roots(np.r_[1.0, -phi_lvl])
+print(f"Контраст: AR({p}) за ln(ціни): max|полюс| = {np.abs(poles_lvl).max():.4f} (≈ 1: межа стійкості) — тому модель будується за дохідностями")
+
+th = np.linspace(0, 2 * np.pi, 400); steps = 30
+imp = signal.lfilter(b_poly, a_poly, np.r_[1.0, np.zeros(steps - 1)])
+fig, ax = plt.subplots(1, 3, figsize=(17, 5))
+for a_, (pl, zr, ttl) in zip(ax[:2], [(poles, zeros, f"Карта полюсів і нулів W(z): дохідності {CRYPTO}"),
+                                      (poles_lvl, np.array([]), f"AR({p}) за ln(ціни): полюс біля межі")]):
+    a_.plot(np.cos(th), np.sin(th), "k-", lw=1); a_.axhline(0, color="gray", lw=.5); a_.axvline(0, color="gray", lw=.5)
+    a_.plot(pl.real, pl.imag, "rx", ms=10, mew=2, label="полюси"); 
+    if len(zr): a_.plot(zr.real, zr.imag, "bo", mfc="none", ms=9, mew=1.5, label="нулі")
+    a_.set_aspect("equal"); a_.set_xlim(-1.3, 1.3); a_.set_ylim(-1.3, 1.3); a_.set_title(ttl, fontsize=10); a_.legend(loc="upper left"); a_.set_xlabel("Re z"); a_.set_ylabel("Im z")
+ax[2].stem(range(steps), imp); ax[2].set_title("Імпульсна характеристика W(z)"); ax[2].set_xlabel("k")
+save_fig("G_pole_zero.png")
+--- OUTPUT ---
+  тип        значення    |z|  запас 1-|z|
+полюс  0.4292+0.0000j 0.4292       0.5708
+полюс -0.1716+0.3352j 0.3766       0.6234
+полюс -0.1716-0.3352j 0.3766       0.6234
+ нуль  0.4414+0.0000j 0.4414       0.5586
+ нуль -0.1113+0.0000j 0.1113       0.8887
+
+max|полюс| = 0.4292 -> система АСИМПТОТИЧНО СТІЙКА (усі |z_j| < 1)
+Нулів у z = 0: 1 (через p > m); нулі поза колом (немінімально-фазова): 0
+Контраст: AR(3) за ln(ціни): max|полюс| = 1.0014 (≈ 1: межа стійкості) — тому модель будується за дохідностями
+
+<Figure size 1700x500 with 3 Axes>
+
+=== CELL 32 (code) ===
+# ============================ 6.4. КЕРОВАНІСТЬ ============================
+rk = lambda M: int(np.linalg.matrix_rank(M, tol=1e-9 * np.linalg.norm(M, 2)))
+
+def sylvester(a, b):                                        # a, b — коефіцієнти за спаданням степенів z
+    pa, mb = len(a) - 1, len(b) - 1; S = np.zeros((pa + mb, pa + mb))
+    for i in range(mb): S[i, i:i + pa + 1] = a
+    for i in range(pa): S[mb + i, i:i + mb + 1] = b
+    return S
+
+def realize(a, b):
+    # канонічна керована форма: F — супровідна матриця, G = e_p, y = C x + D u, D = b0
+    pa = len(a) - 1; bf = np.r_[b, np.zeros(pa + 1 - len(b))]
+    F = np.zeros((pa, pa)); F[:-1, 1:] = np.eye(pa - 1); F[-1, :] = -a[1:][::-1]
+    G = np.zeros((pa, 1)); G[-1, 0] = 1.0
+    c = bf[1:] - bf[0] * a[1:]                              # c_j = b_j - b0·a_j
+    return F, G, c[::-1].reshape(1, -1), float(bf[0])
+
+def kalman(F, G): return np.hstack([np.linalg.matrix_power(F, i) @ G for i in range(F.shape[0])])
+def observ(F, Cm): return np.vstack([Cm @ np.linalg.matrix_power(F, i) for i in range(F.shape[0])])
+
+def analyze(a, b, label):
+    sy = sylvester(a, b); sv_ = np.linalg.svd(sy, compute_uv=False)
+    F, G, Cm, D = realize(a, b); Kc, Ob = kalman(F, G), observ(F, Cm)
+    dmin = min((abs(pz_ - zz) for pz_ in np.roots(a) for zz in np.roots(b)), default=np.inf)
+    return F, G, Cm, D, {"випадок": label, "σ_min/σ_max (Сильвестр)": sv_[-1] / sv_[0], "min|полюс−нуль|": dmin,
+                         "спільні корені": "Є" if rk(sy) < sy.shape[0] else "немає", "rank Калмана": rk(Kc), "|det Калмана|": abs(np.linalg.det(Kc)),
+                         "rank спостережуваності": rk(Ob), "p": len(a) - 1}
+
+F, G, Cm, D, row_main = analyze(a_poly, b_poly, "реальна модель W(z)")
+
+# верифікація реалізації: (1) передавальна функція та (2) часовий відгук збігаються з B/A
+zs = np.exp(1j * np.array([0.3, 1.1, 2.0, 2.9])) * 1.2
+W_ss = np.array([(Cm @ np.linalg.solve(zz * np.eye(p) - F, G)).item() + D for zz in zs])
+W_ba = np.array([np.polyval(b_poly[::-1], 1 / zz) / np.polyval(a_poly[::-1], 1 / zz) for zz in zs])
+u_t = RNG.standard_normal(200); xs_ = np.zeros((p, 1)); y_ss = []
+for uk in u_t:
+    y_ss.append((Cm @ xs_).item() + D * uk); xs_ = F @ xs_ + G * uk
+e_tf, e_sim = np.abs(W_ss - W_ba).max(), np.abs(np.array(y_ss) - signal.lfilter(b_poly, a_poly, u_t)).max()
+print(f"Верифікація: |W_ss(z) − B/A| = {e_tf:.1e}; |y_ss(k) − lfilter| = {e_sim:.1e}"); assert e_tf < 1e-9 and e_sim < 1e-9
+
+# штучний приклад скорочення: множимо B на (z − λ), λ — дійсний полюс
+rows = [row_main]
+real_poles = poles[np.abs(poles.imag) < 1e-9].real
+if len(real_poles) and M_B + 1 <= p:
+    lam = real_poles[0]; b_demo = np.polymul(b_poly, [1.0, -lam])
+    rows.append(analyze(a_poly, b_demo, f"приклад: нуль у полюсі λ = {lam:.3f}")[-1])
+ctrl6 = pd.DataFrame(rows); save_table(ctrl6, "G_controllability.csv")
+print("\n" + ctrl6.to_string(index=False, float_format=lambda v: f"{v:.3g}"))
+Kc = kalman(F, G)
+print(f"\nМатриця керованості [G, FG, ..., F^{p-1}G]: rank = {rk(Kc)} (потрібно {p}), det = {np.linalg.det(Kc):.3g} -> {'ПОВНІСТЮ КЕРОВАНА' if rk(Kc) == p else 'не керована'}")
+print("Висновок: точного алгебраїчного скорочення немає (спільних коренів у межах машинного допуску не виявлено), проте повна ARX(3,2) "
+      "близька до скорочення полюса й нуля через надлишкові лаги (min|полюс−нуль| = 0.012), тоді як у редукованій ARX(1,1) скорочення не виявлено (відстань 0.237). "
+      "У штучному прикладі зі скороченням rank Калмана залишається p (канонічна форма завжди керована), а rank спостережуваності падає.")
+# Редукована модель ARX(1, 1) без незначущих старших лагів (k = 1..n6-1)X_red = np.column_stack([-z[:-1], u[1:], u[:-1]])
+b_red, _, _ = ols(z[1:], X_red)
+_, _, _, _, row_red = analyze(np.r_[1.0, b_red[0]], b_red[1:], "редукована ARX(1,1)")
+print("\nПорівняння повної ARX(3,2) та редукованої ARX(1,1):")
+print(pd.DataFrame([row_main, row_red]).to_string(index=False, float_format=lambda v: f"{v:.3g}"))
+--- OUTPUT ---
+Верифікація: |W_ss(z) − B/A| = 1.1e-16; |y_ss(k) − lfilter| = 2.2e-16
+
+                         випадок  σ_min/σ_max (Сильвестр)  min|полюс−нуль| спільні корені  rank Калмана  |det Калмана|  rank спостережуваності  p
+             реальна модель W(z)                  0.00109           0.0122          немає             3              1                       3  3
+приклад: нуль у полюсі λ = 0.429                 3.15e-17         4.44e-16              Є             3              1                       2  3
+
+Матриця керованості [G, FG, ..., F^2G]: rank = 3 (потрібно 3), det = -1 -> ПОВНІСТЮ КЕРОВАНА
+Висновок: спільних коренів у A і B немає -> модель мінімальна (і керована, і спостережувана). У штучному прикладі зі скороченням rank Калмана залишається p (канонічна форма завжди керована), а rank спостережуваності падає — саме так скорочення проявляється на практиці.
+
+Порівняння повної ARX(3,2) та редукованої ARX(1,1):
+            випадок  σ_min/σ_max (Сильвестр)  min|полюс−нуль| спільні корені  rank Калмана  |det Калмана|  rank спостережуваності  p
+реальна модель W(z)                  0.00109           0.0122          немає             3              1                       3  3
+редукована ARX(1,1)                    0.105            0.237          немає             1              1                       1  1
